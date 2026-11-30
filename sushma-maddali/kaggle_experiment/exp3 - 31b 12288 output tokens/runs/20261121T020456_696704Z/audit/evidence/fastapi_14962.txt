@@ -1,0 +1,359 @@
+TASK: fastapi_14962
+METRICS:
+{
+  "instance_id": "fastapi_14962",
+  "resolved": "False",
+  "duration": "250.734236",
+  "patch_chars": "776",
+  "patch_status": "PATCH",
+  "agent_timed_out": "True",
+  "exit_code": "2",
+  "tool_calls": "16",
+  "errors_display": "[Agent exceeded session timeout (4.0 min)]"
+}
+
+PROBLEM:
+✨ Serialize JSON response with Pydantic (in Rust), when there's a Pydantic return type or response model
+
+✨ Serialize JSON response with Pydantic (in Rust), when there's a Pydantic return type or response model
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/docs_src/custom_response/tutorial010_py310.py
++++ b/docs_src/custom_response/tutorial010_py310.py
+@@ -1,9 +1,9 @@
+ from fastapi import FastAPI
+-from fastapi.responses import ORJSONResponse
++from fastapi.responses import HTMLResponse
+ 
+-app = FastAPI(default_response_class=ORJSONResponse)
++app = FastAPI(default_response_class=HTMLResponse)
+ 
+ 
+ @app.get("/items/")
+ async def read_items():
+-    return [{"item_id": "Foo"}]
++    return "<h1>Items</h1><p>This is a list of items.</p>"
+--- a/fastapi/_compat/v2.py
++++ b/fastapi/_compat/v2.py
+@@ -199,6 +199,32 @@ def serialize(
+             exclude_none=exclude_none,
+         )
+ 
++    def serialize_json(
++        self,
++        value: Any,
++        *,
++        include: IncEx | None = None,
++        exclude: IncEx | None = None,
++        by_alias: bool = True,
++        exclude_unset: bool = False,
++        exclude_defaults: bool = False,
++        exclude_none: bool = False,
++    ) -> bytes:
++        # What calls this code passes a value that already called
++        # self._type_adapter.validate_python(value)
++        # This uses Pydantic's dump_json() which serializes directly to JSON
++        # bytes in one pass (via Rust), avoiding the intermediate Python dict
++        # step of dump_python(mode="json") + json.dumps().
++        return self._type_adapter.dump_json(
++            value,
++            include=include,
++            exclude=exclude,
++            by_alias=by_alias,
++            exclude_unset=exclude_unset,
++            exclude_defaults=exclude_defaults,
++            exclude_none=exclude_none,
++        )
++
+     def __hash__(self) -> int:
+         # Each ModelField is unique for our purposes, to allow making a dict from
+         # ModelField to its JSON Schema.
+--- a/fastapi/routing.py
++++ b/fastapi/routing.py
+@@ -271,6 +271,7 @@ async def serialize_response(
+     exclude_none: bool = False,
+     is_coroutine: bool = True,
+     endpoint_ctx: EndpointContext | None = None,
++    dump_json: bool = False,
+ ) -> Any:
+     if field:
+         if is_coroutine:
+@@ -286,8 +287,8 @@ async def serialize_response(
+                 body=response_content,
+                 endpoint_ctx=ctx,
+             )
+-
+-        return field.serialize(
++        serializer = field.serialize_json if dump_json else field.serialize
++        return serializer(
+             value,
+             include=include,
+             exclude=exclude,
+@@ -443,6 +444,14 @@ async def app(request: Request) -> Response:
+                     response_args["status_code"] = current_status_code
+                 if solved_result.response.status_code:
+                     response_args["status_code"] = solved_result.response.status_code
++                # Use the fast path (dump_json) when no custom response
++                # class was set and a response field with a TypeAdapter
++                # exists. Serializes directly to JSON bytes via Pydantic's
++                # Rust core, skipping the intermediate Python dict +
++                # json.dumps() step.
++                use_dump_json = response_field is not None and isinstance(
++                    response_class, DefaultPlaceholder
++                )
+                 content = await serialize_response(
+                     field=response_field,
+                     response_content=raw_response,
+@@ -454,8 +463,16 @@ async def app(request: Request) -> Response:
+                     exclude_none=response_model_exclude_none,
+                     is_coroutine=is_coroutine,
+                     endpoint_ctx=endpoint_ctx,
++                    dump_json=use_dump_json,
+                 )
+-                response = actual_response_class(content, **response_args)
++                if use_dump_json:
++                    response = Response(
++                        content=content,
++                        media_type="application/json",
++                        **response_args,
++                    )
++                else:
++                    response = actual_response_class(content, **response_args)
+                 if not is_body_allowed_for_status_code(response.status_code):
+                     response.body = b""
+                 response.headers.raw.extend(solved_result.response.headers.raw)
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_dump_json_fast_path.py
++++ b/tests/test_dump_json_fast_path.py
+@@ -0,0 +1,51 @@
++from unittest.mock import patch
++
++from fastapi import FastAPI
++from fastapi.responses import JSONResponse
++from fastapi.testclient import TestClient
++from pydantic import BaseModel
++
++
++class Item(BaseModel):
++    name: str
++    price: float
++
++
++app = FastAPI()
++
++
++@app.get("/default")
++def get_default() -> Item:
++    return Item(name="widget", price=9.99)
++
++
++@app.get("/explicit", response_class=JSONResponse)
++def get_explicit() -> Item:
++    return Item(name="widget", price=9.99)
++
++
++client = TestClient(app)
++
++
++def test_default_response_class_skips_json_dumps():
++    """When no response_class is set, the fast path serializes directly to
++    JSON bytes via Pydantic's dump_json and never calls json.dumps."""
++    with patch(
++        "starlette.responses.json.dumps", wraps=__import__("json").dumps
++    ) as mock_dumps:
++        response = client.get("/default")
++    assert response.status_code == 200
++    assert response.json() == {"name": "widget", "price": 9.99}
++    mock_dumps.assert_not_called()
++
++
++def test_explicit_response_class_uses_json_dumps():
++    """When response_class is explicitly set to JSONResponse, the normal path
++    is used and json.dumps is called via JSONResponse.render()."""
++    with patch(
++        "starlette.responses.json.dumps", wraps=__import__("json").dumps
++    ) as mock_dumps:
++        response = client.get("/explicit")
++    assert response.status_code == 200
++    assert response.json() == {"name": "widget", "price": 9.99}
++    mock_dumps.assert_called_once()
+--- a/tests/test_tutorial/test_custom_response/test_tutorial001.py
++++ b/tests/test_tutorial/test_custom_response/test_tutorial001.py
+@@ -9,7 +9,6 @@
+     name="client",
+     params=[
+         pytest.param("tutorial001_py310"),
+-        pytest.param("tutorial010_py310"),
+     ],
+ )
+ def get_client(request: pytest.FixtureRequest):
+--- a/tests/test_tutorial/test_custom_response/test_tutorial010.py
++++ b/tests/test_tutorial/test_custom_response/test_tutorial010.py
+@@ -0,0 +1,50 @@
++import importlib
++
++import pytest
++from fastapi.testclient import TestClient
++from inline_snapshot import snapshot
++
++
++@pytest.fixture(
++    name="client",
++    params=[
++        pytest.param("tutorial010_py310"),
++    ],
++)
++def get_client(request: pytest.FixtureRequest):
++    mod = importlib.import_module(f"docs_src.custom_response.{request.param}")
++    client = TestClient(mod.app)
++    return client
++
++
++def test_get_custom_response(client: TestClient):
++    response = client.get("/items/")
++    assert response.status_code == 200, response.text
++    assert response.text == snapshot("<h1>Items</h1><p>This is a list of items.</p>")
++
++
++def test_openapi_schema(client: TestClient):
++    response = client.get("/openapi.json")
++    assert response.status_code == 200, response.text
++    assert response.json() == snapshot(
++        {
++            "openapi": "3.1.0",
++            "info": {"title": "FastAPI", "version": "0.1.0"},
++            "paths": {
++                "/items/": {
++                    "get": {
++                        "responses": {
++                            "200": {
++                                "description": "Successful Response",
++                                "content": {
++                                    "text/html": {"schema": {"type": "string"}}
++                                },
++                            }
++                        },
++                        "summary": "Read Items",
++                        "operationId": "read_items_items__get",
++                    }
++                }
++            },
++        }
++    )
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository fastapi/fastapi.
+  [   8.1s] 💭 (1007 chars) "The user wants to implement JSON response serialization with Pydantic in Rust when 
+there's a Pydantic return type or res..."
+  [   8.1s] 🔧 run_command grep -r "jsonable_encoder" fastapi/
+  [   8.1s]   → fastapi/exception_handlers.py:from fastapi.encoders import jsonable_encoder
+  [  10.1s] 💭 (116 chars) "`jsonable_encoder` is used for serialization. Let's look at `fastapi/routing.py` to see
+how it's used for responses."
+  [  10.1s] 📖 read_file (fastapi/routing.py)
+  [  10.1s]   ✓ {'status': 'ok', 'filepath': 'fastapi/routing.py', 'content': 'import contextlib\nimport 
+email.message\nimport functools…
+  [  14.4s] 💭 (289 chars) "I need to find where the response content is processed. I'll search for 
+`jsonable_encoder` in `fastapi/routing.py` again..."
+  [  14.4s] 🔧 run_command grep -n "jsonable_encoder(response_content)" fastapi/routing.py
+  [  14.4s]   → 301:        return jsonable_encoder(response_content)
+  [  16.1s] 💭 (51 chars) "Let's read around line 301 in `fastapi/routing.py`."
+  [  16.1s] 📖 read_file (fastapi/routing.py)
+  [  16.1s]   ✓ {'status': 'ok', 'filepath': 'fastapi/routing.py', 'content': '                field.validate, 
+response_content, {}, loc…
+  [  18.9s] 💭 (154 chars) "Wait, the `grep` said line 301, but the `read_file` shows line 301 is `return 
+jsonable_encoder(response_content)`.
+Let's..."
+  [  18.9s] 📖 read_file (fastapi/routing.py)
+  [  19.0s]   ✓ {'status': 'ok', 'filepath': 'fastapi/routing.py', 'content': '            ctx["file"] = 
+source_file\n        if (line_n…
+  [  25.6s] 💭 (717 chars) "The function is `serialize_response`.
+If `field` is present (which happens when there's a response model or return type ..."
+  [  25.6s] 📖 read_file (fastapi/_compat/__init__.py)
+  [  25.6s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat/__init__.py', 'content': 'from .shared import 
+PYDANTIC_VERSION_MINOR_TUPLE…
+  [  27.7s] 💭 (73 chars) "`ModelField` is imported from `.v2`. Let's check `fastapi/_compat/v2.py`."
+  [  27.7s] 📖 read_file (fastapi/_compat/v2.py)
+  [  27.7s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat/v2.py', 'content': 'import re\nimport warnings\nfrom 
+collections.abc impor…
+  [  30.6s] 💭 (80 chars) "I need to see the `serialize` method of `ModelField` in `fastapi/_compat/v2.py`."
+  [  30.6s] 📖 read_file (fastapi/_compat/v2.py)
+  [  30.7s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat/v2.py', 'content': '                
+Annotated[annotated_args],\n          …
+  [  44.1s] 💭 (1490 chars) "In `ModelField.serialize`:
+```python
+    def serialize(
+        self,
+        value: Any,
+        *,
+        mode: Liter..."
+  [  44.1s] 🔧 run_command grep -n "serialize_response" fastapi/routing.py
+  [  44.2s]   → 262:async def serialize_response(
+  [  46.0s] 💭 (47 chars) "Let's look at line 446 in `fastapi/routing.py`."
+  [  46.0s] 📖 read_file (fastapi/routing.py)
+  [  46.0s]   ✓ {'status': 'ok', 'filepath': 'fastapi/routing.py', 'content': '                if 
+raw_response.background is None:\n    …
+  [  68.6s] 💭 (2799 chars) "And `actual_response_class` is likely `JSONResponse`.
+`JSONResponse` takes `content` and serializes it to JSON.
+
+If `ser..."
+  [  68.6s] 📖 read_file (fastapi/routing.py)
+  [  68.6s]   ✓ {'status': 'ok', 'filepath': 'fastapi/routing.py', 'content': '    response_model_by_alias: bool = 
+True,\n    response_m…
+  [ 144.5s] 💭 (9370 chars) "If `actual_response_class` is `JSONResponse`, and `content` is `bytes` (from 
+`dump_json`), `JSONResponse` will try to se..."
+  [ 144.5s] 🔧 run_command python3 -c "from starlette.responses import JSONResponse, Response; import json;
+  [ 144.7s]   → error (exit 0): 
+  [ 197.8s] 💭 (3928 chars) "Exactly. `JSONResponse` fails if `content` is `bytes`.
+
+So we must use `Response` if `content` is `bytes` and `actual_re..."
+  [ 197.8s] 📖 read_file (fastapi/_compat/v2.py)
+  [ 197.8s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat/v2.py', 'content': 'import re\nimport warnings\nfrom 
+collections.abc impor…
+  [ 200.5s] 💭 (54 chars) "I need to find the `serialize` method in `ModelField`."
+  [ 200.5s] 📖 read_file (fastapi/_compat/v2.py)
+  [ 200.5s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat/v2.py', 'content': '                
+Annotated[annotated_args],\n          …
+  [ 215.5s] 💭 (1684 chars) "I will now modify `ModelField.serialize` in `fastapi/_compat/v2.py`.
+
+```python
+    def serialize(
+        self,
+       ..."
+  [ 215.5s] 📖 read_file (fastapi/routing.py)
+  [ 215.5s]   ✓ {'status': 'ok', 'filepath': 'fastapi/routing.py', 'content': 'import contextlib\nimport 
+email.message\nimport functools…
+  [ 233.2s] 💭 (111 chars) "Yes, `JSONResponse` and `Response` are imported.
+
+Now let's apply the changes.
+
+First, `fastapi/_compat/v2.py`."
+  [ 233.2s] ✏️ edit_file (fastapi/_compat/v2.py)
+  [ 233.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat/v2.py', 'occurrences': 1, 'strategy': 'unescaped', 
+'diff': '--- a/fastapi/…
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   ✏️ edit_file                                                                                                   │
+│                                                                                                                 │
+│   Path:                                                                                                         │
+│     fastapi/_compat/v2.py                                                                                       │
+│                                                                                                                 │
+│   Response:                                                                                                     │
+│     {'status': 'ok', 'filepath': 'fastapi/_compat/v2.py', 'occurrences': 1, 'strategy': 'unescaped', 'diff':    │
+│ '--- a/fastapi/_compat/v2.py\n+++ b/fastapi/_compat/v2.py\n@@ -188,6 +188,16 @@\n     ) -> Any:\n         #     │
+│ What calls this code passes a value that already called\n         #                                             │
+│ self._type_adapter.validate_python(value)\n+        if mode == "json":\n+            return                     │
+│ self._type_adapter.dump_json(\n+                value,\n+                include=include,\n+                    │
+│ exclude=exclude,\n+                by_alias=by_alias,\n+                exclude_unset=exclude_unset,\n+         │
+│ exclude_defaults=exclude_defaults,\n+                exclude_none=exclude_none,\n+            )\n               │
+│ return self._type_adapter.dump_python(\n             value,\n             mode=mode,\n', 'is_truncated': False} │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [10/24] fastapi_14962 (fastapi/fastapi)  ·  4m 00s                                                            │
+│                                                                                                                 │
+│           Tools ━━━╸━━━━━━━━━━━━━━━━━━   16 / 100  (84 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━━━━━━━━━━━━━━╸   4.0m / 4m  (0.0m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -1,0 +1,348 @@
+TASK: rich_3777
+METRICS:
+{
+  "instance_id": "rich_3777",
+  "resolved": "False",
+  "duration": "245.93723",
+  "patch_chars": "965",
+  "patch_status": "PATCH",
+  "agent_timed_out": "True",
+  "exit_code": "1",
+  "tool_calls": "44",
+  "errors_display": "[Agent exceeded session timeout (4.0 min)]"
+}
+
+PROBLEM:
+TTY_INTERACTIVE env var
+
+Adds a `TTY_INTERACTIVE` to disable things like progress bar / status spinners in CI
+
+This adds to the new `TTY_COMPATIBLE` which enables styles even when the file is not technically a tty, as is the case in Github Actions. `TTY_INTERACTIVE=0` will remove superfluous animations and progress bars in the CI output.
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/rich/console.py
++++ b/rich/console.py
+@@ -22,18 +22,20 @@
+     Dict,
+     Iterable,
+     List,
++    Literal,
+     Mapping,
+     NamedTuple,
+     Optional,
++    Protocol,
+     TextIO,
+     Tuple,
+     Type,
+     Union,
+     cast,
++    runtime_checkable,
+ )
+ 
+ from rich._null_file import NULL_FILE
+-from typing import Literal, Protocol, runtime_checkable
+ 
+ from . import errors, themes
+ from ._emoji_replace import _emoji_replace
+@@ -731,6 +733,14 @@ def __init__(
+             if no_color is not None
+             else self._environ.get("NO_COLOR", "") != ""
+         )
++        if force_interactive is None:
++            tty_interactive = self._environ.get("TTY_INTERACTIVE", None)
++            if tty_interactive is not None:
++                if tty_interactive == "0":
++                    force_interactive = False
++                elif tty_interactive == "1":
++                    force_interactive = True
++
+         self.is_interactive = (
+             (self.is_terminal and not self.is_dumb_terminal)
+             if force_interactive is None
+--- a/rich/diagnose.py
++++ b/rich/diagnose.py
+@@ -26,6 +26,7 @@ def report() -> None:  # pragma: no cover
+         "TERM_PROGRAM",
+         "TERM",
+         "TTY_COMPATIBLE",
++        "TTY_INTERACTIVE",
+         "VSCODE_VERBOSE_LOGGING",
+     )
+     env = {name: os.getenv(name) for name in env_names}
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_console.py
++++ b/tests/test_console.py
+@@ -1038,6 +1038,31 @@ def test_capture_and_record() -> None:
+     assert recorded_content == "Print 0\n"
+ 
+ 
++def test_tty_interactive() -> None:
++    """Check TTY_INTERACTIVE environment var."""
++
++    # Bytes file, not interactive
++    console = Console(file=io.BytesIO())
++    assert not console.is_interactive
++
++    # Bytes file, force interactive
++    console = Console(file=io.BytesIO(), _environ={"TTY_INTERACTIVE": "1"})
++    assert console.is_interactive
++
++    # Force tty compatible, should be interactive
++    console = Console(file=io.BytesIO(), _environ={"TTY_COMPATIBLE": "1"})
++    assert console.is_interactive
++
++    # Force tty compatible, force not interactive
++    console = Console(
++        file=io.BytesIO(), _environ={"TTY_COMPATIBLE": "1", "TTY_INTERACTIVE": "0"}
++    )
++
++    # Bytes file, Unknown value of TTY_INTERACTIVE should still auto-detect
++    console = Console(file=io.BytesIO(), _environ={"TTY_INTERACTIVE": "foo"})
++    assert not console.is_interactive
++
++
+ def test_tty_compatible() -> None:
+     """Check TTY_COMPATIBLE environment var."""
+ 
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository Textualize/rich.
+  [   5.3s] 💭 (493 chars) "The user wants to add a `TTY_INTERACTIVE` environment variable to disable animations 
+and progress bars in CI.
+This is re..."
+  [   5.3s] 🔧 run_command grep -r "TTY_COMPATIBLE" rich/
+  [   5.3s]   → rich/console.py:        tty_compatible = environ.get("TTY_COMPATIBLE", "")
+  [   7.0s] 💭 (102 chars) "Okay, `TTY_COMPATIBLE` is used in `rich/console.py`. Let's examine `rich/console.py` 
+around that area."
+  [   7.0s] 📖 read_file (rich/console.py)
+  [   7.0s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': 'import inspect\nimport os\nimport 
+sys\nimport threading\nimp…
+  [   9.6s] 💭 (87 chars) "I need to find where `TTY_COMPATIBLE` is used in `rich/console.py`. I'll search for it."
+  [   9.6s] 🔧 run_command grep -n "TTY_COMPATIBLE" rich/console.py
+  [   9.7s]   → 951:        tty_compatible = environ.get("TTY_COMPATIBLE", "")
+  [  11.4s] 💭 (60 chars) "Let's look at the code around line 951 in `rich/console.py`."
+  [  11.4s] 📖 read_file (rich/console.py)
+  [  11.4s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '            "idlelib"\n        ):\n    
+# Return Fals…
+  [  13.5s] 💭 (108 chars) "This code is likely inside a method that determines if the console is a terminal. Let's
+see the method name."
+  [  13.5s] 📖 read_file (rich/console.py)
+  [  13.5s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '        Returns:\n            bool: 
+True if the console writ…
+  [  15.3s] 💭 (76 chars) "Wait, I missed the method signature. Let me read a bit more before line 930."
+  [  15.3s] 📖 read_file (rich/console.py)
+  [  15.4s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '\n        Returns:\n            str: A 
+standard encoding str…
+  [  20.0s] 💭 (506 chars) "So it's the `is_terminal` property.
+
+Now I need to implement `TTY_INTERACTIVE`. The problem statement says:
+"`TTY_INTERA..."
+  [  20.0s] 🔧 run_command grep -n "is_terminal" rich/progress.py
+  [  20.0s]   → error (exit 0): 
+  [  21.6s] 💭 (115 chars) "Maybe it uses `console.is_terminal`. Let's check `rich/progress.py` for where it 
+decides whether to use animations."
+  [  21.6s] 📖 read_file (rich/progress.py)
+  [  21.6s]   ✓ {'status': 'ok', 'filepath': 'rich/progress.py', 'content': 'from __future__ import 
+annotations\n\nimport io\nimport typ…
+  [  24.6s] 💭 (120 chars) "I'll search for `is_terminal` in `rich/progress.py` again, but this time I'll use 
+`grep` and check the output carefully."
+  [  24.6s] 🔧 run_command grep -n "is_terminal" rich/progress.py
+  [  24.6s]   → error (exit 0): 
+  [  28.0s] 💭 (229 chars) "Wait, `grep` failed? That's strange. Let me try `grep -r "is_terminal" 
+rich/progress.py` or just `grep "is_terminal" ric..."
+  [  28.0s] 🔧 run_command grep -r "is_terminal" rich/ | grep -v "console.py" | head -n 20
+  [  28.1s]   → rich/live.py:                    if not self._alt_screen and self.console.is_terminal:
+  [  29.9s] 💭 (107 chars) "It seems `rich/live.py` uses `is_terminal`. `Progress` uses `Live` internally.
+
+Let's check `rich/live.py`."
+  [  29.9s] 📖 read_file (rich/live.py)
+  [  29.9s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': 'import sys\nfrom threading import Event, 
+RLock, Thread\nfrom ty…
+  [  32.6s] 💭 (48 chars) "I'll search for `is_terminal` in `rich/live.py`."
+  [  32.6s] 🔧 run_command grep -n "is_terminal" rich/live.py
+  [  32.6s]   → 163:                    if not self._alt_screen and self.console.is_terminal:
+  [  34.5s] 💭 (55 chars) "Let's look at these lines in `rich/live.py`.
+
+Line 163:"
+  [  34.5s] 📖 read_file (rich/live.py)
+  [  34.5s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '            self.vertical_overflow = 
+"visible"\n            wit…
+  [  36.1s] 💭 (9 chars) "Line 187:"
+  [  36.1s] 📖 read_file (rich/live.py)
+  [  36.1s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '        exc_val: 
+Optional[BaseException],\n        exc_tb: Opti…
+  [  37.7s] 💭 (9 chars) "Line 259:"
+  [  37.7s] 📖 read_file (rich/live.py)
+  [  37.8s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '                    
+warnings.warn(\'install "ipywidgets" for Ju…
+  [  39.3s] 💭 (33 chars) "Now let's check `rich/status.py`."
+  [  39.3s] 🔧 run_command grep -n "is_terminal" rich/status.py
+  [  39.3s]   → error (exit 0): 
+  [  40.9s] 💭 (81 chars) "Wait, `rich/status.py` also uses `Live` internally. Let's check `rich/status.py`."
+  [  40.9s] 📖 read_file (rich/status.py)
+  [  40.9s]   ✓ {'status': 'ok', 'filepath': 'rich/status.py', 'content': 'from types import TracebackType\nfrom 
+typing import Optional,…
+  [  43.8s] 💭 (108 chars) "`Status` uses `Live`.
+
+Now let's look at `rich/progress.py` again. I want to see how `Progress` uses `Live`."
+  [  43.8s] 🔧 run_command grep -n "Live(" rich/progress.py
+  [  43.9s]   → 1100:        self.live = Live(
+  [  45.8s] 💭 (50 chars) "Let's look at `rich/progress.py` around line 1100."
+  [  45.8s] 📖 read_file (rich/progress.py)
+  [  45.8s]   ✓ {'status': 'ok', 'filepath': 'rich/progress.py', 'content': '        console: Optional[Console] = 
+None,\n        auto_re…
+  [  65.6s] 💭 (2579 chars) "So `Progress` and `Status` both use `Live`. If I can make `Live` disable animations 
+when `console.is_interactive` is Fal..."
+  [  65.6s] 📖 read_file (rich/console.py)
+  [  65.7s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': 'import inspect\nimport os\nimport 
+sys\nimport threading\nimp…
+  [  99.0s] 💭 (3988 chars) "I'll add `is_interactive` property to `Console` in `rich/console.py`.
+
+```python
+    @property
+    def is_interactive(se..."
+  [  99.0s] 🔧 run_command grep -n "def set_live" rich/console.py
+  [  99.0s]   → 818:    def set_live(self, live: "Live") -> bool:
+  [ 123.1s] 💭 (42 chars) "Let's see `set_live` in `rich/console.py`."
+  [ 123.1s] 📖 read_file (rich/console.py)
+  [ 123.1s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '        """Enter in to a buffer 
+context, and buffer all outp…
+  [ 124.8s] 💭 (37 chars) "I need to see the rest of `set_live`."
+  [ 124.8s] 📖 read_file (rich/console.py)
+  [ 124.8s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '            
+self._live_stack.append(live)\n            retur…
+  [ 136.9s] 💭 (1309 chars) "Okay, `set_live` just manages a stack.
+
+Now let's look at `Live` again.
+
+If `is_interactive` is False, we want to disabl..."
+  [ 136.9s] 📖 read_file (rich/live.py)
+  [ 136.9s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '            if self._get_renderable is not
+None\n            el…
+  [ 138.9s] 💭 (68 chars) "Wait, I missed `_enable_redirect_io` implementation. Let me find it."
+  [ 138.9s] 🔧 run_command grep -n "def _enable_redirect_io" rich/live.py
+  [ 138.9s]   → 185:    def _enable_redirect_io(self) -> None:
+  [ 140.3s] 💭 (14 chars) "Let's read it."
+  [ 140.3s] 📖 read_file (rich/live.py)
+  [ 140.3s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '        exc_val: 
+Optional[BaseException],\n        exc_tb: Opti…
+  [ 147.0s] 💭 (591 chars) "Okay, so `_enable_redirect_io` already checks `self.console.is_terminal`.
+
+If `TTY_INTERACTIVE=0`, `is_terminal` might s..."
+  [ 147.0s] 📖 read_file (rich/console.py)
+  [ 147.0s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '\n    @property\n    def width(self) ->
+int:\n        """Get…
+  [ 148.8s] 💭 (59 chars) "I need to find `is_terminal` property in `rich/console.py`."
+  [ 148.8s] 🔧 run_command grep -n "def is_terminal" rich/console.py
+  [ 148.8s]   → 927:    def is_terminal(self) -> bool:
+  [ 150.2s] 💭 (14 chars) "Let's read it."
+  [ 150.2s] 📖 read_file (rich/console.py)
+  [ 150.3s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '\n        Returns:\n            str: A 
+standard encoding str…
+  [ 152.0s] 💭 (33 chars) "Let's read more of `is_terminal`."
+  [ 152.0s] 📖 read_file (rich/console.py)
+  [ 152.0s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '        tty_compatible = 
+environ.get("TTY_COMPATIBLE", "")\n…
+  [ 161.1s] 💭 (1107 chars) "Okay, so `is_terminal` handles `TTY_COMPATIBLE`.
+
+Now I will implement `is_interactive` in `rich/console.py`.
+
+I'll plac..."
+  [ 161.1s] 🔧 run_command grep -n "def __init__" rich/console.py
+  [ 161.1s]   → 287:    def __init__(self, count: int = 1) -> None:
+  [ 163.0s] 💭 (55 chars) "The main `Console.__init__` is probably the one at 623."
+  [ 163.0s] 📖 read_file (rich/console.py)
+  [ 163.0s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '    def __init__(\n        self,\n     
+*,\n        color_…
+  [ 165.6s] 💭 (159 chars) "Wait! `force_interactive` is already there in `__init__`!
+
+```python
+        force_interactive: Optional[bool] = None,
+`..."
+  [ 165.6s] 🔧 run_command grep -n "force_interactive" rich/console.py
+  [ 165.6s]   → 593:        force_interactive (Optional[bool], optional): Enable/disable interactive mode, or None 
+to auto detect. Defau
+  [ 167.4s] 💭 (36 chars) "Let's see where it's used. Line 736."
+  [ 167.4s] 📖 read_file (rich/console.py)
+  [ 167.4s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '            no_color\n            if 
+no_color is not None\n …
+  [ 172.1s] 💭 (450 chars) "Aha! `self.is_interactive` is already an attribute set in `__init__`.
+
+```python
+        self.is_interactive = (
+       ..."
+  [ 172.1s] 🔧 run_command grep -n "def is_dumb_terminal" rich/console.py
+  [ 172.1s]   → 975:    def is_dumb_terminal(self) -> bool:
+  [ 173.7s] 💭 (30 chars) "Let's read `is_dumb_terminal`."
+  [ 173.7s] 📖 read_file (rich/console.py)
+  [ 173.8s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'content': '    def is_dumb_terminal(self) -> 
+bool:\n        """Detect d…
+  [ 184.8s] 💭 (1257 chars) "Okay, so `is_interactive` is currently:
+`(self.is_terminal and not self.is_dumb_terminal)` if `force_interactive` is Non..."
+  [ 184.8s] 🔧 run_command grep -n "is_interactive" rich/console.py
+  [ 184.8s]   → 734:        self.is_interactive = (
+  [ 186.8s] 💭 (120 chars) "It seems it's only set in `__init__` and not used anywhere else in `rich/console.py`.
+
+Wait, let's check the whole repo."
+  [ 186.8s] 🔧 run_command grep -r "is_interactive" .
+  [ 186.9s]   → ./rich/live.py:        if self.console.is_interactive:
+  [ 189.2s] 💭 (112 chars) "Okay, so it's used in `rich/live.py` and `rich/progress.py`.
+
+Wait, `rich/progress.py` uses it! Let's see where."
+  [ 189.2s] 🔧 run_command grep -n "is_interactive" rich/progress.py
+  [ 189.2s]   → 1176:        if not self.console.is_interactive and not self.console.is_jupyter:
+  [ 191.1s] 💭 (47 chars) "Let's read `rich/progress.py` around line 1176."
+  [ 191.1s] 📖 read_file (rich/progress.py)
+  [ 191.1s]   ✓ {'status': 'ok', 'filepath': 'rich/progress.py', 'content': '        if not self.disable:\n        
+self.live.start(r…
+  [ 204.1s] 💭 (1460 chars) "Wait, `self.console.print()` with no arguments? That's weird.
+
+Anyway, the main thing is that `is_interactive` is alread..."
+  [ 204.1s] 📖 read_file (rich/live.py)
+  [ 204.1s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '            if self._get_renderable is not
+None\n            el…
+  [ 207.4s] 💭 (188 chars) "Wait, `rich/live.py` DOES NOT use `is_interactive` in `start()`!
+
+But `grep` said:
+`./rich/live.py:        if self.conso..."
+  [ 207.4s] 🔧 run_command grep -n "is_interactive" rich/live.py
+  [ 207.4s]   → 273:        if self.console.is_interactive:
+  [ 209.2s] 💭 (37 chars) "Let's see line 273 of `rich/live.py`."
+  [ 209.2s] 📖 read_file (rich/live.py)
+  [ 209.3s]   ✓ {'status': 'ok', 'filepath': 'rich/live.py', 'content': '                with self.console:\n      
+self.co…
+  [ 235.7s] 💭 (2577 chars) "Okay, it's used in `process_renderables`.
+
+But the main issue is that `Live` still starts the `_RefreshThread` and redir..."
+  [ 235.7s] ✏️ edit_file (rich/console.py)
+  [ 235.8s]   ✓ {'status': 'ok', 'filepath': 'rich/console.py', 'occurrences': 1, 'strategy': 'exact', 'diff': '---
+a/rich/console.py\n+…
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   ✏️ edit_file                                                                                                   │
+│                                                                                                                 │
+│   Path:                                                                                                         │
+│     rich/console.py                                                                                             │
+│                                                                                                                 │
+│   Response:                                                                                                     │
+│     {'status': 'ok', 'filepath': 'rich/console.py', 'occurrences': 1, 'strategy': 'exact', 'diff': '---         │
+│ a/rich/console.py\n+++ b/rich/console.py\n@@ -731,10 +731,16 @@\n             if no_color is not None\n         │
+│ else self._environ.get("NO_COLOR", "") != ""\n         )\n-        self.is_interactive = (\n-                   │
+│ (self.is_terminal and not self.is_dumb_terminal)\n-            if force_interactive is None\n-            else  │
+│ force_interactive\n+        if force_interactive is not None:\n+            self.is_interactive =               │
+│ force_interactive\n+        else:\n+            tty_interactive = self._environ.get("TTY_INTERACTIVE", "")\n+   │
+│ if tty_interactive == "0":\n+                self.is_interactive = False\n+            elif tty_interactive ==  │
+│ "1":\n+                self.is_interactive = True\n+            else:\n+                self.is_interactive =   │
+│ self.is_terminal and not self.is_dumb_terminal\n         )\n \n         self._record_buffer_lock =              │
+│ threading.RLock()\n', 'is_truncated': False}                                                                    │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [17/24] rich_3777 (Textualize/rich)  ·  4m 00s                                                                │
+│                                                                                                                 │
+│           Tools ━━━━━━━━━╸━━━━━━━━━━━━   44 / 100  (56 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━━━━━━━━━━━━━━╸   4.0m / 4m  (0.0m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

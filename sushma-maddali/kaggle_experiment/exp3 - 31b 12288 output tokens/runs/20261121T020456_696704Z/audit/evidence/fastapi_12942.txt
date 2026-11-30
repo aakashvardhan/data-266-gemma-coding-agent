@@ -1,0 +1,397 @@
+TASK: fastapi_12942
+METRICS:
+{
+  "instance_id": "fastapi_12942",
+  "resolved": "False",
+  "duration": "249.706296",
+  "patch_chars": "4499",
+  "patch_status": "PATCH",
+  "agent_timed_out": "True",
+  "exit_code": "2",
+  "tool_calls": "23",
+  "errors_display": "[Agent exceeded session timeout (4.0 min)]"
+}
+
+PROBLEM:
+🐛 Fix tagged discriminated union not recognized as body field
+
+## Problem
+
+When using a union type models with a tagged discriminator as an endpoint parameter, like the following:
+
+```py
+class Pie(BaseModel):
+    time_to_cook: int
+    num_ingredients: int
+
+
+class ApplePie(Pie):
+    fruit: Literal["apple"] = "apple"
+
+
+class PumpkinPie(Pie):
+    filling: Literal["pumpkin"] = "pumpkin"
+
+
+def get_discriminator_value(v: Any) -> str:
+    if isinstance(v, dict):
+        return v.get("fruit", v.get("filling"))
+    return getattr(v, "fruit", getattr(v, "filling", None))
+
+
+Dessert = Annotated[
+    Annotated[ApplePie, Tag("apple")] | Annotated[PumpkinPie, Tag("pumpkin")],
+    Discriminator(get_discriminator_value),
+]
+
+
+app = FastAPI()
+@app.post("/dessert")
+async def dinner(dessert: Dessert) -> dict[str, Any]:
+    return dessert.model_dump()
+```
+
+FastAPI fails to identify it correctly as **body** payload. It incorrectly considers it's a query parameter, which then causes a validation error. The workaround currently is to explicitly tell FastAPI it's a body parameter using `dessert: Annotated[Dessert, Body()]`
+
+## Fix
+
+The solution is to improve the function handling type annotations by handling the case where we can have `Annotated`
+ types inside an `Annotated` type.
+
+---
+
+Discussed in https://github.com/fastapi/fastapi/discussions/12941
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/fastapi/_compat.py
++++ b/fastapi/_compat.py
+@@ -590,6 +590,9 @@ def field_annotation_is_complex(annotation: Union[Type[Any], None]) -> bool:
+     if origin is Union or origin is UnionType:
+         return any(field_annotation_is_complex(arg) for arg in get_args(annotation))
+ 
++    if origin is Annotated:
++        return field_annotation_is_complex(get_args(annotation)[0])
++
+     return (
+         _annotation_is_complex(annotation)
+         or _annotation_is_complex(origin)
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_union_body_discriminator.py
++++ b/tests/test_union_body_discriminator.py
+@@ -0,0 +1,188 @@
++from typing import Any, Dict, Union
++
++from dirty_equals import IsDict
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from inline_snapshot import snapshot
++from pydantic import BaseModel, Field
++from typing_extensions import Annotated, Literal
++
++from .utils import needs_pydanticv2
++
++
++@needs_pydanticv2
++def test_discriminator_pydantic_v2() -> None:
++    from pydantic import Tag
++
++    app = FastAPI()
++
++    class FirstItem(BaseModel):
++        value: Literal["first"]
++        price: int
++
++    class OtherItem(BaseModel):
++        value: Literal["other"]
++        price: float
++
++    Item = Annotated[
++        Union[Annotated[FirstItem, Tag("first")], Annotated[OtherItem, Tag("other")]],
++        Field(discriminator="value"),
++    ]
++
++    @app.post("/items/")
++    def save_union_body_discriminator(
++        item: Item, q: Annotated[str, Field(description="Query string")]
++    ) -> Dict[str, Any]:
++        return {"item": item}
++
++    client = TestClient(app)
++    response = client.post("/items/?q=first", json={"value": "first", "price": 100})
++    assert response.status_code == 200, response.text
++    assert response.json() == {"item": {"value": "first", "price": 100}}
++
++    response = client.post("/items/?q=other", json={"value": "other", "price": 100.5})
++    assert response.status_code == 200, response.text
++    assert response.json() == {"item": {"value": "other", "price": 100.5}}
++
++    response = client.get("/openapi.json")
++    assert response.status_code == 200, response.text
++    assert response.json() == snapshot(
++        {
++            "openapi": "3.1.0",
++            "info": {"title": "FastAPI", "version": "0.1.0"},
++            "paths": {
++                "/items/": {
++                    "post": {
++                        "summary": "Save Union Body Discriminator",
++                        "operationId": "save_union_body_discriminator_items__post",
++                        "parameters": [
++                            {
++                                "name": "q",
++                                "in": "query",
++                                "required": True,
++                                "schema": {
++                                    "type": "string",
++                                    "description": "Query string",
++                                    "title": "Q",
++                                },
++                            }
++                        ],
++                        "requestBody": {
++                            "required": True,
++                            "content": {
++                                "application/json": {
++                                    "schema": {
++                                        "oneOf": [
++                                            {"$ref": "#/components/schemas/FirstItem"},
++                                            {"$ref": "#/components/schemas/OtherItem"},
++                                        ],
++                                        "discriminator": {
++                                            "propertyName": "value",
++                                            "mapping": {
++                                                "first": "#/components/schemas/FirstItem",
++                                                "other": "#/components/schemas/OtherItem",
++                                            },
++                                        },
++                                        "title": "Item",
++                                    }
++                                }
++                            },
++                        },
++                        "responses": {
++                            "200": {
++                                "description": "Successful Response",
++                                "content": {
++                                    "application/json": {
++                                        "schema": IsDict(
++                                            {
++                                                # Pydantic 2.10, in Python 3.8
++                                                # TODO: remove when dropping support for Python 3.8
++                                                "type": "object",
++                                                "title": "Response Save Union Body Discriminator Items  Post",
++                                            }
++                                        )
++                                        | IsDict(
++                                            {
++                                                "type": "object",
++                                                "additionalProperties": True,
++                                                "title": "Response Save Union Body Discriminator Items  Post",
++                                            }
++                                        )
++                                    }
++                                },
++                            },
++                            "422": {
++                                "description": "Validation Error",
++                                "content": {
++                                    "application/json": {
++                                        "schema": {
++                                            "$ref": "#/components/schemas/HTTPValidationError"
++                                        }
++                                    }
++                                },
++                            },
++                        },
++                    }
++                }
++            },
++            "components": {
++                "schemas": {
++                    "FirstItem": {
++                        "properties": {
++                            "value": {
++                                "type": "string",
++                                "const": "first",
++                                "title": "Value",
++                            },
++                            "price": {"type": "integer", "title": "Price"},
++                        },
++                        "type": "object",
++                        "required": ["value", "price"],
++                        "title": "FirstItem",
++                    },
++                    "HTTPValidationError": {
++                        "properties": {
++                            "detail": {
++                                "items": {
++                                    "$ref": "#/components/schemas/ValidationError"
++                                },
++                                "type": "array",
++                                "title": "Detail",
++                            }
++                        },
++                        "type": "object",
++                        "title": "HTTPValidationError",
++                    },
++                    "OtherItem": {
++                        "properties": {
++                            "value": {
++                                "type": "string",
++                                "const": "other",
++                                "title": "Value",
++                            },
++                            "price": {"type": "number", "title": "Price"},
++                        },
++                        "type": "object",
++                        "required": ["value", "price"],
++                        "title": "OtherItem",
++                    },
++                    "ValidationError": {
++                        "properties": {
++                            "loc": {
++                                "items": {
++                                    "anyOf": [{"type": "string"}, {"type": "integer"}]
++                                },
++                                "type": "array",
++                                "title": "Location",
++                            },
++                            "msg": {"type": "string", "title": "Message"},
++                            "type": {"type": "string", "title": "Error Type"},
++                        },
++                        "type": "object",
++                        "required": ["loc", "msg", "type"],
++                        "title": "ValidationError",
++                    },
++                }
++            },
++        }
++    )
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository fastapi/fastapi.
+  [   9.0s] 💭 (1103 chars) "The user is reporting an issue where a tagged discriminated union used as an endpoint 
+parameter is not recognized as a b..."
+  [   9.0s] 🔧 run_command grep -r "Annotated" fastapi | head -n 20
+  [   9.0s]   → fastapi/datastructures.py:from typing_extensions import Annotated, Doc
+  [  11.1s] 💭 (136 chars) "`fastapi/dependencies/utils.py` seems to have some logic for extracting `Annotated` 
+info.
+Let's examine `fastapi/depende..."
+  [  11.1s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  11.1s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': 'import inspect\nimport 
+sys\nfrom contextlib im…
+  [  14.3s] 💭 (176 chars) "The `get_sub_dependant` function is likely where the parameter analysis happens. Let's 
+read more of `fastapi/dependencie..."
+  [  14.3s] 🔧 run_command grep -n "Annotated" fastapi/dependencies/utils.py
+  [  14.3s]   → 75:from typing_extensions import Annotated, get_args, get_origin
+  [  16.3s] 💭 (63 chars) "Let's look at lines 370-453 of `fastapi/dependencies/utils.py`."
+  [  16.3s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  16.4s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '    value: Any,\n    
+is_path_param: bool,\n) -…
+  [  55.5s] 💭 (2776 chars) "The code at lines 371-374:
+```python
+    # Extract Annotated info
+    if get_origin(use_annotation) is Annotated:
+      ..."
+  [  55.5s] 📝 write_file (reproduce_issue.py, 55 lines)
+  [  55.5s]   ✓ {'status': 'ok', 'filepath': 'reproduce_issue.py', 'size': 1879}
+  [  57.0s] 💭 (39 chars) "Now let's run this reproduction script."
+  [  57.0s] 🔧 run_command python3 reproduce_issue.py
+  [  57.6s]   → error (exit 0): 
+  [  85.2s] 💭 (1924 chars) "The reproduction script failed with `pydantic.errors.PydanticUserError: Tag not 
+provided for choice`.
+This is because I ..."
+  [  85.2s] 📝 write_file (reproduce_issue_simple.py, 39 lines)
+  [  85.2s]   ✓ {'status': 'ok', 'filepath': 'reproduce_issue_simple.py', 'size': 1011}
+  [  86.4s] 💭 (13 chars) "Now run this."
+  [  86.4s] 🔧 run_command python3 reproduce_issue_simple.py
+  [  87.0s]   → Status code: 200
+  [  98.3s] 💭 (275 chars) "It worked. So `Annotated[Annotated[ApplePie, Metadata("inner")], Metadata("outer")]` is
+correctly identified as a body.
+..."
+  [  98.3s] 📝 write_file (reproduce_issue_union.py, 39 lines)
+  [  98.3s]   ✓ {'status': 'ok', 'filepath': 'reproduce_issue_union.py', 'size': 972}
+  [  99.6s] 💭 (9 chars) "Run this."
+  [  99.6s] 🔧 run_command python3 reproduce_issue_union.py
+  [ 100.2s]   → error (exit 0): 
+  [ 114.8s] 💭 (1662 chars) "Aha! `Status code: 422`, `Response body: {'detail': [{'type': 'missing', 'loc': 
+['query', 'dessert'], 'msg': 'Field requ..."
+  [ 114.8s] 📖 read_file (fastapi/dependencies/utils.py)
+  [ 114.8s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '        elif 
+is_uploadfile_or_nonable_uploadfi…
+  [ 146.1s] 💭 (747 chars) "The logic is:
+```python
+        elif not field_annotation_is_scalar(annotation=type_annotation):
+            field_info ..."
+  [ 146.1s] 🔧 run_command grep -r "def field_annotation_is_scalar" .
+  [ 146.2s]   → ./fastapi/_compat.py:def field_annotation_is_scalar(annotation: Any) -> bool:
+  [ 147.5s] 💭 (44 chars) "It's in `fastapi/_compat.py`. Let's read it."
+  [ 147.5s] 📖 read_file (fastapi/_compat.py)
+  [ 147.6s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat.py', 'content': 'import warnings\nfrom collections 
+import deque\nfrom copy…
+  [ 150.2s] 💭 (68 chars) "I need to find `field_annotation_is_scalar` in `fastapi/_compat.py`."
+  [ 150.2s] 🔧 run_command grep -n "def field_annotation_is_scalar" fastapi/_compat.py
+  [ 150.3s]   → 601:def field_annotation_is_scalar(annotation: Any) -> bool:
+  [ 152.2s] 💭 (82 chars) "Let's read `field_annotation_is_scalar` and `field_annotation_is_scalar_sequence`."
+  [ 152.2s] 📖 read_file (fastapi/_compat.py)
+  [ 152.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat.py', 'content': 'def 
+field_annotation_is_scalar(annotation: Any) -> bool:\…
+  [ 154.3s] 💭 (82 chars) "`field_annotation_is_scalar` calls `field_annotation_is_complex`. Let's find that."
+  [ 154.3s] 🔧 run_command grep -n "def field_annotation_is_complex" fastapi/_compat.py
+  [ 154.3s]   → 588:def field_annotation_is_complex(annotation: Union[Type[Any], None]) -> bool:
+  [ 155.9s] 💭 (35 chars) "Read `field_annotation_is_complex`."
+  [ 155.9s] 📖 read_file (fastapi/_compat.py)
+  [ 155.9s]   ❌ {'status': 'error', 'error_type': 'ValueError', 'error_message': 'start_line (588) cannot be 
+greater than end_line (587)…
+  [ 157.2s] 💭 (7 chars) "My bad."
+  [ 157.2s] 📖 read_file (fastapi/_compat.py)
+  [ 157.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat.py', 'content': 'def 
+field_annotation_is_complex(annotation: Union[Type[An…
+  [ 158.7s] 💭 (29 chars) "And `_annotation_is_complex`."
+  [ 158.7s] 🔧 run_command grep -n "def _annotation_is_complex" fastapi/_compat.py
+  [ 158.7s]   → 580:def _annotation_is_complex(annotation: Union[Type[Any], None]) -> bool:
+  [ 160.3s] 💭 (30 chars) "Read `_annotation_is_complex`."
+  [ 160.3s] 📖 read_file (fastapi/_compat.py)
+  [ 160.3s]   ✓ {'status': 'ok', 'filepath': 'fastapi/_compat.py', 'content': 'def 
+_annotation_is_complex(annotation: Union[Type[Any], N…
+  [ 213.6s] 💭 (6555 chars) "Wait, `_annotation_is_complex` does NOT handle `Annotated`.
+`field_annotation_is_complex` handles `Union` and `UnionType..."
+  [ 213.6s] 📖 read_file (fastapi/dependencies/utils.py)
+  [ 213.6s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '        (\n            
+Request,\n            W…
+  [ 215.6s] 💭 (63 chars) "I missed the part where `Annotated` is handled. Let me find it."
+  [ 215.6s] 🔧 run_command grep -n "if get_origin(use_annotation) is Annotated" fastapi/dependencies/utils.
+  [ 215.6s]   → 371:    if get_origin(use_annotation) is Annotated:
+  [ 217.2s] 💭 (21 chars) "Read around line 371."
+  [ 217.2s] 📖 read_file (fastapi/dependencies/utils.py)
+  [ 217.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '    type_annotation: Any 
+= Any\n    use_annota…
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   📖 read_file                                                                                                  │
+│                                                                                                                 │
+│   Path:                                                                                                         │
+│     fastapi/dependencies/utils.py                                                                               │
+│                                                                                                                 │
+│   Response:                                                                                                     │
+│     {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '    type_annotation: Any = Any\n  │
+│ use_annotation: Any = Any\n    if annotation is not inspect.Signature.empty:\n        use_annotation =          │
+│ annotation\n        type_annotation = annotation\n    # Extract Annotated info\n    if                          │
+│ get_origin(use_annotation) is Annotated:\n        annotated_args = get_args(annotation)\n                       │
+│ type_annotation = annotated_args[0]\n        fastapi_annotations = [\n            arg\n            for arg in   │
+│ annotated_args[1:]\n            if isinstance(arg, (FieldInfo, params.Depends))\n        ]\n                    │
+│ fastapi_specific_annotations = [\n            arg\n            for arg in fastapi_annotations\n            if   │
+│ isinstance(arg, (params.Param, params.Body, params.Depends))\n        ]\n        if                             │
+│ fastapi_specific_annotations:\n            fastapi_annotation: Union[FieldInfo, params.Depends, None] = (',     │
+│ 'start_line': 365, 'end_line': 385, 'total_lines': 1012, 'is_truncated': False}                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [6/24] fastapi_12942 (fastapi/fastapi)  ·  4m 00s                                                             │
+│                                                                                                                 │
+│           Tools ━━━━━╺━━━━━━━━━━━━━━━━   23 / 100  (77 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━━━━━━━━━━━━━━━   4.0m / 4m  (0.0m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

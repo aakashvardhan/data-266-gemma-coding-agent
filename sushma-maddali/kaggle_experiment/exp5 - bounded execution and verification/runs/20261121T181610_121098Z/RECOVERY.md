@@ -1,0 +1,13 @@
+# Experiment 5 executed-notebook review
+
+The user-provided notebook is preserved unchanged as `executed.ipynb`. All 24 screening tasks completed. The final packaging cell reports creation of `/kaggle/working/submission.zip`; the archive itself was not attached and was not regenerated here. Its contents cannot be independently confirmed from notebook output alone.
+
+Experiment 5 resolved 7/24 (29.17%), exactly the same seven tasks as experiment 3. Evaluation duration was 4,980.137068 seconds (83m00s), versus 4,762.224421 (79m22s). Agent timeouts increased from 11 to 13, and empty patches from two to four. These results do not demonstrate improvement; prefer experiment 3 for the current screening comparison. One run per configuration does not isolate the effect of thinking, command timeout, or prompt changes.
+
+The notebook confirms 31B, 12,288 output tokens, 2,048 thinking tokens, four-minute agent sessions and 30-second commands. Official verification remained 300 seconds; rich_4006 returned 124 and took about 544 seconds overall. The four-minute cap covers the agent session, not the full setup/verification duration.
+
+First successful source edit was observed for 18 tasks: mean 99.706077 seconds; five were within 60 seconds. Null timings can include unmarked shell edits and do not prove no edit occurred. For example requests_7502 has a nonempty patch and null edit timing. Only three verification attempts were automatically recognized, despite additional custom reproduction commands visible in the transcript (e.g. fastapi_14303 and rich_3296). Do not interpret the other 21 flags as proof no verification happened. All reported verifier-output paths are missing: the reporting lookup failed to expose logs, not evidence of absent verification. Download the original whole run directory, especially harness artifacts and per-task harness_result.json, before the Kaggle session expires.
+
+The optional analyzer was invoked for fastapi_15661 and spent much of the remaining session searching release-related code. Its call encountered a context-window error (20,481 input + 12,288 reserved output > 32,768); the task timed out without a patch. Lower thinking budget did not eliminate context-overflow risk. Prompt checkpoints were not reliably followed; edits for several failed tasks started after 198 seconds.
+
+CSV/summary were recovered from displayed notebook tables; durations are displayed to six decimals and errors can be truncated. Original full traces, exact patches, task JSON, runtime metadata and verifier logs are not available in this upload. Three detected verification attempts are an instrumentation count, not a reliable behavioral rate. No inference was rerun and no submission ZIP was generated during recovery.

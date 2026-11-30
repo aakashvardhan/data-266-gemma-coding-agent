@@ -1,0 +1,259 @@
+TASK: fastapi_15588
+METRICS:
+{
+  "instance_id": "fastapi_15588",
+  "resolved": "False",
+  "duration": "189.116596",
+  "patch_chars": "1089",
+  "patch_status": "PATCH",
+  "agent_timed_out": "False",
+  "exit_code": "1",
+  "tool_calls": "18",
+  "errors_display": "[]"
+}
+
+PROBLEM:
+♻️ Validate Server Sent Event fields to avoid applications from sending broken data
+
+## Pull Request
+
+<!--
+Please start with a GitHub Discussion.
+
+Once a team member asks you to open a PR, create it and link the discussion here.
+
+Obvious typo fixes can be made in a PR without starting a discussion.
+-->
+
+Discussion: <!-- Link to the GitHub Discussion -->
+
+## Description
+
+♻️ Validate Server Sent Event fields to avoid applications from sending broken data
+
+This was reported multiple times as a "vulnerability" by users probably using automated AI tools, with the argument that if input was taken from the request and passed directly to an event unfiltered, it could break the client.
+
+If an app sets an `id` or `event` with multi-line content, I would consider that app broken, and probably the app itself vulnerable to something, not FastAPI. With this change, if any app sets invalid multi-line values (sourced from unfiltered input or in any other way), FastAPI will make it a server error (which it is, as the app is sending invalid data).
+
+I don't think the code before this PR has a bug, less a vulnerability. This change is mainly a quality of life improvement to prevent badly written apps from shooting themselves in the foot by passing unsanitized data directly to a SSE.
+
+<!-- Write the description of your PR here -->
+
+## AI Disclaimer
+
+<!-- If using AI, write here the prompt and model used -->
+
+Codex with GPT-5.5
+
+<details>
+<summary>AI transcript</summary>
+
+<!-- Paste here the entire AI transcript -->
+
+</details>
+
+## Checklist
+
+- [ ] This PR is an obvious typo fix, or it links to a GitHub Discussion for the proposed code change.
+- [x] I added tests for the change.
+- [x] The new or updated tests fail on the main branch and pass on this PR.
+- [x] Coverage stays at 100%.
+- [x] The documentation explains the change if needed.
+
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/fastapi/sse.py
++++ b/fastapi/sse.py
+@@ -33,10 +33,20 @@ class EventSourceResponse(StreamingResponse):
+     media_type = "text/event-stream"
+ 
+ 
+-def _check_id_no_null(v: str | None) -> str | None:
++def _check_single_line(v: str | None, field_name: str) -> str | None:
++    if v is not None and ("\r" in v or "\n" in v):
++        raise ValueError(f"SSE '{field_name}' must be a single line")
++    return v
++
++
++def _check_event_single_line(v: str | None) -> str | None:
++    return _check_single_line(v, "event")
++
++
++def _check_id_valid(v: str | None) -> str | None:
+     if v is not None and "\0" in v:
+         raise ValueError("SSE 'id' must not contain null characters")
+-    return v
++    return _check_single_line(v, "id")
+ 
+ 
+ class ServerSentEvent(BaseModel):
+@@ -86,24 +96,27 @@ class ServerSentEvent(BaseModel):
+     ] = None
+     event: Annotated[
+         str | None,
++        AfterValidator(_check_event_single_line),
+         Doc(
+             """
+             Optional event type name.
+ 
+             Maps to `addEventListener(event, ...)` on the browser. When omitted,
+-            the browser dispatches on the generic `message` event.
++            the browser dispatches on the generic `message` event. Must be a
++            single line.
+             """
+         ),
+     ] = None
+     id: Annotated[
+         str | None,
+-        AfterValidator(_check_id_no_null),
++        AfterValidator(_check_id_valid),
+         Doc(
+             """
+             Optional event ID.
+ 
+             The browser sends this value back as the `Last-Event-ID` header on
+-            automatic reconnection. **Must not contain null (`\\0`) characters.**
++            automatic reconnection. **Must be a single line** and must not contain
++            null (`\\0`) characters.
+             """
+         ),
+     ] = None
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_sse.py
++++ b/tests/test_sse.py
+@@ -221,6 +221,15 @@ def test_server_sent_event_null_id_rejected():
+         ServerSentEvent(data="test", id="has\0null")
+ 
+ 
++@pytest.mark.parametrize("field_name", ["event", "id"])
++@pytest.mark.parametrize("value", ["first\nsecond", "first\rsecond", "first\r\nsecond"])
++def test_server_sent_event_single_line_fields_reject_newlines(
++    field_name: str, value: str
++):
++    with pytest.raises(ValueError, match=f"SSE '{field_name}' must be a single line"):
++        ServerSentEvent(data="test", **{field_name: value})
++
++
+ def test_server_sent_event_negative_retry_rejected():
+     with pytest.raises(ValueError):
+         ServerSentEvent(data="test", retry=-1)
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository fastapi/fastapi.
+  [   4.2s] 💭 (383 chars) "The user wants to validate Server Sent Event (SSE) fields to prevent applications from 
+sending broken data (specifically..."
+  [   4.2s] 📖 read_file (fastapi/sse.py)
+  [   4.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/sse.py', 'content': 'from typing import Annotated, 
+Any\n\nfrom annotated_doc impor…
+  [  36.6s] 💭 (4050 chars) "The `ServerSentEvent` class is a Pydantic model.
+The problem statement says: "If an app sets an `id` or `event` with mul..."
+  [  36.6s] 🔧 run_command find tests -name "*sse*"
+  [  36.7s]   → tests/test_sse.py
+  [  38.1s] 💭 (62 chars) "`tests/test_sse.py` seems like the right place. Let's read it."
+  [  38.1s] 📖 read_file (tests/test_sse.py)
+  [  38.1s]   ✓ {'status': 'ok', 'filepath': 'tests/test_sse.py', 'content': 'import asyncio\nimport time\nfrom 
+collections.abc import A…
+  [  49.2s] 💭 (655 chars) "I can add a test case to `tests/test_sse.py` that tries to create a `ServerSentEvent` 
+with newlines in `id` or `event` a..."
+  [  49.2s] 📝 write_file (repro.py, 19 lines)
+  [  49.2s]   ✓ {'status': 'ok', 'filepath': 'repro.py', 'size': 630}
+  [  50.3s] 💭 (25 chars) "Now run the repro script."
+  [  50.3s] 🔧 run_command python3 repro.py
+  [  50.9s]   → Event with newline did not raise error
+  [  68.5s] 💭 (1776 chars) "As expected, it doesn't raise an error.
+
+Now I will implement the fix in `fastapi/sse.py`.
+
+I'll add a validator `_check..."
+  [  68.5s] ✏️ edit_file (fastapi/sse.py)
+  [  68.5s]   ✓ {'status': 'ok', 'filepath': 'fastapi/sse.py', 'occurrences': 1, 'strategy': 'exact', 'diff': '--- 
+a/fastapi/sse.py\n+++…
+  [  79.8s] 💭 (54 chars) "Now apply it to `event` and `id` in `ServerSentEvent`."
+  [  79.8s] ✏️ edit_file (fastapi/sse.py)
+  [  79.8s]   ❌ {'status': 'error', 'error_type': 'FileEditError', 'error_message': "Failed to replace: old_string
+not found. Ensure you…
+  [  81.9s] 💭 (94 chars) "Ah, I might have missed some whitespace or indentation. Let me read the file again to be
+sure."
+  [  81.9s] 📖 read_file (fastapi/sse.py)
+  [  81.9s]   ✓ {'status': 'ok', 'filepath': 'fastapi/sse.py', 'content': '\n    For example, `data="hello"` 
+produces `data: "hello"` on…
+  [  93.2s] 💭 (781 chars) "The `event` field starts around line 93.
+
+```python
+    event: Annotated[
+        str | None,
+        Doc(
+            "..."
+  [  93.2s] ✏️ edit_file (fastapi/sse.py)
+  [  93.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/sse.py', 'occurrences': 1, 'strategy': 'exact', 'diff': '--- 
+a/fastapi/sse.py\n+++…
+  [  99.9s] 💭 (9 chars) "Now `id`:"
+  [  99.9s] ✏️ edit_file (fastapi/sse.py)
+  [ 100.0s]   ❌ {'status': 'error', 'error_type': 'FileEditError', 'error_message': "Failed to replace: old_string
+not found. Ensure you…
+  [ 102.0s] 💭 (95 chars) "I'm still having trouble with the `id` field replacement. Let me read the `id` field 
+carefully."
+  [ 102.0s] 📖 read_file (fastapi/sse.py)
+  [ 102.1s]   ✓ {'status': 'ok', 'filepath': 'fastapi/sse.py', 'content': '            Maps to 
+`addEventListener(event, ...)` on the bro…
+  [ 114.1s] 💭 (730 chars) "Ah, I see. The `old_string` I used had `\0` but the file has `\\0` in the docstring 
+(escaped).
+
+```python
+    id: Annota..."
+  [ 114.1s] ✏️ edit_file (fastapi/sse.py)
+  [ 114.1s]   ❌ {'status': 'error', 'error_type': 'FileEditError', 'error_message': "Failed to replace: old_string
+not found. Ensure you…
+  [ 117.2s] 💭 (74 chars) "I'll try to use a smaller `old_string` to avoid issues with the docstring."
+  [ 117.2s] ✏️ edit_file (fastapi/sse.py)
+  [ 117.3s]   ✓ {'status': 'ok', 'filepath': 'fastapi/sse.py', 'occurrences': 1, 'strategy': 'exact', 'diff': '--- 
+a/fastapi/sse.py\n+++…
+  [ 118.5s] 💭 (37 chars) "Now let's run the repro script again."
+  [ 118.5s] 🔧 run_command python3 repro.py
+  [ 119.0s]   → Event with newline raised error: 1 validation error for ServerSentEvent
+  [ 122.8s] 💭 (304 chars) "The repro script now shows that it raises the expected `ValueError`.
+
+Now I should add these tests to `tests/test_sse.py..."
+  [ 122.8s] 📖 read_file (tests/test_sse.py)
+  [ 122.8s]   ✓ {'status': 'ok', 'filepath': 'tests/test_sse.py', 'content': '    assert len(data_lines) == 
+2\n\n\ndef test_no_keepalive…
+  [ 139.4s] 💭 (1332 chars) "Wait, I'm not allowed to modify test files.
+
+"STRICT RULE: NEVER modify, create, or delete test files (`*_test.py`, `tes..."
+  [ 139.4s] 📝 write_file (test_server_error.py, 23 lines)
+  [ 139.4s]   ✓ {'status': 'ok', 'filepath': 'test_server_error.py', 'size': 709}
+  [ 140.6s] 💭 (26 chars) "Run the server error test."
+  [ 140.6s] 🔧 run_command python3 test_server_error.py
+  [ 141.4s]   → error (exit 0): 
+  [ 148.0s] 💭 (362 chars) "The traceback is cut off, but it seems it's raising an exception. In `TestClient`, 
+exceptions in the app are raised as e..."
+  [ 148.0s] 🔧 run_command rm repro.py test_server_error.py
+  [ 148.0s]   🔧 
+  [ 172.2s] 💭 (23 chars) "Now I submit the patch."
+  [ 172.2s] 🤖 submit_patch
+  [ 172.2s]   → submit_patch: {"status": "ok", "patch_size": 1089, "files_changed": 1}
+  [ 176.2s] 💭 (204 chars) "The fix has been implemented and verified. I added a validator to `ServerSentEvent` in 
+`fastapi/sse.py` to prevent `even..."
+  [ 176.2s] ✅ Agent finished: The `id` and `event` fields of the `ServerSentEvent` model in `fastapi/sse.py` now 
+include a validator `_check_sse_field_no_newlines` that raises a `ValueError` if newline characters (`\n` or `\r`) 
+ar...
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   ✅ Agent Finished                                                                                             │
+│                                                                                                                 │
+│   Message:                                                                                                      │
+│     The `id` and `event` fields of the `ServerSentEvent` model in `fastapi/sse.py` now include a validator      │
+│ `_check_sse_field_no_newlines` that raises a `ValueError` if newline characters (`\n` or `\r`) are present.     │
+│ This ensures that applications cannot send malformed SSE data that would violate the specification and          │
+│ potentially break client-side parsing.                                                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [2/24] fastapi_15588 (fastapi/fastapi)  ·  2m 56s                                                             │
+│                                                                                                                 │
+│           Tools ━━━╸━━━━━━━━━━━━━━━━━━   18 / 100  (82 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━━━━━━━━━╺━━━━━   2.9m / 4m  (1.1m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
