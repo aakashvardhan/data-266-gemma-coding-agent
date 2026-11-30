@@ -1,0 +1,61 @@
+diff --git a/src/httpx/_parsers.py b/src/httpx/_parsers.py
+index 830fccd..e6a0d36 100644
+--- a/src/httpx/_parsers.py
++++ b/src/httpx/_parsers.py
+@@ -375,11 +375,13 @@ class HTTPParser:
+             self.recv_state = State.DONE
+         return body
+ 
+-    def complete(self):
+-        is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
+-        is_keepalive = self.send_keep_alive and self.recv_keep_alive
++    @property
++    def keep_alive(self) -> bool:
++        return self.send_keep_alive and self.recv_keep_alive
+ 
+-        if not (is_fully_complete and is_keepalive):
++    def reset(self):
++        is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
++        if not (is_fully_complete and self.keep_alive):
+             self.close()
+             return
+ 
+diff --git a/src/httpx/_server.py b/src/httpx/_server.py
+index 95226d9..b2767fe 100644
+--- a/src/httpx/_server.py
++++ b/src/httpx/_server.py
+@@ -51,7 +51,8 @@ class HTTPConnection:
+                         self._send_body(response)
+         except Exception:
+             logger.error("Internal Server Error", exc_info=True)
+-
++        finally:
++            self.close()
+     def close(self):
+         self._parser.close()
+ 
+@@ -89,7 +90,14 @@ class HTTPConnection:
+ 
+     # Start it all over again...
+     def _complete(self):
+-        self._parser.complete
++        # Read remaining body to completion
++        try:
++            while True:
++                if self._recv_body() == b'':
++                    break
++        except Exception:
++            pass
++        self._parser.reset()
+         self._idle_expiry = time.monotonic() + self._keepalive_duration
+ 
+ 
+@@ -123,4 +131,7 @@ def serve_http(endpoint):
+ 
+ def run(app):
+     with serve_http(app) as server:
+-        server.wait()
++        try:
++            server.wait()
++        except KeyboardInterrupt:
++            pass
