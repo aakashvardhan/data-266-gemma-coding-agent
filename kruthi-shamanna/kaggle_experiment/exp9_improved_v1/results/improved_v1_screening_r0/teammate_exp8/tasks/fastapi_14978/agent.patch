@@ -1,0 +1,67 @@
+diff --git a/fastapi/params.py b/fastapi/params.py
+index 68f98708..a6cbd315 100644
+--- a/fastapi/params.py
++++ b/fastapi/params.py
+@@ -475,6 +475,7 @@ class Body(FieldInfo):  # type: ignore[misc]
+         default_factory: Callable[[], Any] | None = _Unset,
+         annotation: Any | None = None,
+         embed: bool | None = None,
++        strict_content_type: bool | None = None,
+         media_type: str = "application/json",
+         alias: str | None = None,
+         alias_priority: int | None = _Unset,
+@@ -516,6 +517,7 @@ class Body(FieldInfo):  # type: ignore[misc]
+         **extra: Any,
+     ):
+         self.embed = embed
++        self.strict_content_type = strict_content_type
+         self.media_type = media_type
+         if example is not _Unset:
+             warnings.warn(
+diff --git a/fastapi/routing.py b/fastapi/routing.py
+index 528c9629..717ec7f3 100644
+--- a/fastapi/routing.py
++++ b/fastapi/routing.py
+@@ -369,15 +369,35 @@ def get_request_handler(
+                     if body_bytes:
+                         json_body: Any = Undefined
+                         content_type_value = request.headers.get("content-type")
+-                        if not content_type_value:
+-                            json_body = await request.json()
+-                        else:
++                        strict_content_type = getattr(body_field.field_info, "strict_content_type", None)
++                        if strict_content_type:
++                            if not content_type_value:
++                                raise HTTPException(
++                                    status_code=415, detail="Unsupported Media Type: Content-Type header missing"
++                                )
+                             message = email.message.Message()
+                             message["content-type"] = content_type_value
+-                            if message.get_content_maintype() == "application":
+-                                subtype = message.get_content_subtype()
+-                                if subtype == "json" or subtype.endswith("+json"):
+-                                    json_body = await request.json()
++                            if (
++                                message.get_content_maintype() != "application"
++                                or (
++                                    message.get_content_subtype() != "json"
++                                    and not message.get_content_subtype().endswith("+json")
++                                )
++                            ):
++                                raise HTTPException(
++                                    status_code=415, detail="Unsupported Media Type: Content-Type must be application/json"
++                                )
++                            json_body = await request.json()
++                        else:
++                            if not content_type_value:
++                                json_body = await request.json()
++                            else:
++                                message = email.message.Message()
++                                message["content-type"] = content_type_value
++                                if message.get_content_maintype() == "application":
++                                    subtype = message.get_content_subtype()
++                                    if subtype == "json" or subtype.endswith("+json"):
++                                        json_body = await request.json()
+                         if json_body != Undefined:
+                             body = json_body
+                         else:
