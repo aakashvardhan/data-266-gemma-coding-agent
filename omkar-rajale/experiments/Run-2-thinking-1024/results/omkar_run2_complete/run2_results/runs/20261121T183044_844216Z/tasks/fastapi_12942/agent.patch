@@ -1,0 +1,193 @@
+diff --git a/fastapi/_compat.py b/fastapi/_compat.py
+index 8ea5bf25..64f56a94 100644
+--- a/fastapi/_compat.py
++++ b/fastapi/_compat.py
+@@ -589,6 +589,8 @@ def field_annotation_is_complex(annotation: Union[Type[Any], None]) -> bool:
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         return any(field_annotation_is_complex(arg) for arg in get_args(annotation))
++    if origin is Annotated:
++        return field_annotation_is_complex(get_args(annotation)[0])
+ 
+     return (
+         _annotation_is_complex(annotation)
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..fbc7c229
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,73 @@
++from typing import Any, Literal, Annotated
++from pydantic import BaseModel
++from fastapi import FastAPI, Body
++from fastapi.testclient import TestClient
++
++class Pie(BaseModel):
++    time_to_cook: int
++    num_ingredients: int
++
++class ApplePie(Pie):
++    fruit: Literal["apple"] = "apple"
++
++class PumpkinPie(Pie):
++    filling: Literal["pumpkin"] = "pumpkin"
++
++def get_discriminator_value(v: Any) -> str:
++    if isinstance(v, dict):
++        return v.get("fruit", v.get("filling"))
++    return getattr(v, "fruit", getattr(v, "filling", None))
++
++# This is the problematic type
++# Note: Tag and Discriminator are likely from pydantic or some other library, 
++# but the problem statement uses them. 
++# Wait, Tag and Discriminator are not standard pydantic. 
++# Let me check if they are from pydantic or if I need to define them.
++# Actually, Pydantic v2 has Discriminator. 
++# Let's see.
++from pydantic import Discriminator as PydanticDiscriminator
++
++# The problem statement uses Tag("apple"). 
++# Pydantic doesn't have a Tag class by default for this.
++# Maybe it's a custom class or from another library?
++# Looking at the problem statement again:
++# Dessert = Annotated[
++#     Annotated[ApplePie, Tag("apple")] | Annotated[PumpkinPie, Tag("pumpkin")],
++#     Discriminator(get_discriminator_value),
++# ]
++# If Tag is not defined, this will fail.
++# Let me check if I can find where Tag comes from.
++# Actually, maybe the user meant something else or it's a very recent Pydantic feature.
++# Or maybe they are just placeholders.
++# Let's try to run it and see.
++
++class Tag:
++    def __init__(self, value):
++        self.value = value
++
++# Now try to run the reproduction
++app = FastAPI()
++
++Dessert = Annotated[
++    Annotated[ApplePie, Tag("apple")] | Annotated[PumpkinPie, Tag("pumpkin")],
++    PydanticDiscriminator(get_discriminator_value),
++]
++
++@app.post("/dessert")
++async def dinner(dessert: Dessert) -> dict[str, Any]:
++    return dessert.model_dump()
++
++client = TestClient(app)
++
++def test_repro():
++    # This should be a body parameter
++    response = client.post("/dessert", json={"fruit": "apple", "time_to_cook": 10, "num_ingredients": 3})
++    print(f"Response: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++if __name__ == "__main__":
++    try:
++        test_repro()
++        print("Test passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
+diff --git a/repro_simple.py b/repro_simple.py
+new file mode 100644
+index 00000000..382c75bc
+--- /dev/null
++++ b/repro_simple.py
+@@ -0,0 +1,35 @@
++from typing import Any, Literal, Annotated, Union
++from pydantic import BaseModel, Discriminator
++from fastapi import FastAPI, Body
++from fastapi.testclient import TestClient
++
++class ApplePie(BaseModel):
++    type: Literal["apple"]
++    time_to_cook: int
++
++class PumpkinPie(BaseModel):
++    type: Literal["pumpkin"]
++    time_to_cook: int
++
++Dessert = Annotated[Union[ApplePie, PumpkinPie], Discriminator("type")]
++
++app = FastAPI()
++
++@app.post("/dessert")
++async def dinner(dessert: Dessert) -> dict[str, Any]:
++    return dessert.model_dump()
++
++client = TestClient(app)
++
++def test_repro():
++    # This should be a body parameter
++    response = client.post("/dessert", json={"type": "apple", "time_to_cook": 10})
++    print(f"Response: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++if __name__ == "__main__":
++    try:
++        test_repro()
++        print("Test passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..3290f433
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,54 @@
++
++from fastapi import FastAPI, Body, Query
++from fastapi.testclient import TestClient
++from typing import Annotated, Union, Literal
++from pydantic import BaseModel, Field
++
++class ApplePie(BaseModel):
++    name: Literal["apple"]
++    sugar: int
++
++class PumpkinPie(BaseModel):
++    name: Literal["pumpkin"]
++    spice: int
++
++# Tag is just a dummy metadata class
++class Tag:
++    def __init__(self, value):
++        self.value = value
++    def __repr__(self):
++        return f"Tag({self.value})"
++
++# Discriminated union with nested Annotated
++# This is the case that should fail
++Pie = Annotated[
++    Union[Annotated[ApplePie, Tag("apple")], Annotated[PumpkinPie, Tag("pumpkin")]],
++    Tag("pie"),
++]
++
++app = FastAPI()
++
++@app.post("/pie")
++async def create_pie(pie: Pie):
++    return pie
++
++client = TestClient(app)
++
++def test_nested_annotated_body():
++    # If it's recognized as Body, this should work.
++    # If it's recognized as Query, it will expect it in query params and fail to find it in body,
++    # or fail validation because it's not a scalar.
++    response = client.post("/pie", json={"name": "apple", "sugar": 10})
++    print(f"Response status: {response.status_code}")
++    print(f"Response body: {response.json()}")
++    assert response.status_code == 200
++
++if __name__ == "__main__":
++    try:
++        test_nested_annotated_body()
++        print("Test passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
++        import traceback
++        traceback.print_exc()
++        exit(1)

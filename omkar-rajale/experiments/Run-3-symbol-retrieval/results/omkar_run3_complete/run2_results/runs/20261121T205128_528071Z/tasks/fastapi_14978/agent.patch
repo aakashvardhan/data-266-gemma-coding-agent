@@ -1,0 +1,123 @@
+diff --git a/fastapi/params.py b/fastapi/params.py
+index 68f98708..10319db1 100644
+--- a/fastapi/params.py
++++ b/fastapi/params.py
+@@ -476,6 +476,7 @@ class Body(FieldInfo):  # type: ignore[misc]
+         annotation: Any | None = None,
+         embed: bool | None = None,
+         media_type: str = "application/json",
++        strict_content_type: bool = False,
+         alias: str | None = None,
+         alias_priority: int | None = _Unset,
+         validation_alias: str | AliasPath | AliasChoices | None = None,
+@@ -517,6 +518,7 @@ class Body(FieldInfo):  # type: ignore[misc]
+     ):
+         self.embed = embed
+         self.media_type = media_type
++        self.strict_content_type = strict_content_type
+         if example is not _Unset:
+             warnings.warn(
+                 "`example` has been deprecated, please use `examples` instead",
+diff --git a/fastapi/routing.py b/fastapi/routing.py
+index 528c9629..3d016bae 100644
+--- a/fastapi/routing.py
++++ b/fastapi/routing.py
+@@ -369,7 +369,10 @@ def get_request_handler(
+                     if body_bytes:
+                         json_body: Any = Undefined
+                         content_type_value = request.headers.get("content-type")
++                        strict_content_type = getattr(body_field.field_info, "strict_content_type", False)
+                         if not content_type_value:
++                            if strict_content_type:
++                                raise HTTPException(status_code=415, detail="Unsupported Media Type")
+                             json_body = await request.json()
+                         else:
+                             message = email.message.Message()
+@@ -378,6 +381,8 @@ def get_request_handler(
+                                 subtype = message.get_content_subtype()
+                                 if subtype == "json" or subtype.endswith("+json"):
+                                     json_body = await request.json()
++                            if strict_content_type and json_body == Undefined:
++                                raise HTTPException(status_code=415, detail="Unsupported Media Type")
+                         if json_body != Undefined:
+                             body = json_body
+                         else:
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..ac2e891d
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,73 @@
++import asyncio
++from fastapi import FastAPI, Body, HTTPException
++from fastapi.testclient import TestClient
++import pytest
++
++app = FastAPI()
++
++@app.post("/strict")
++async def strict_endpoint(data: dict = Body(..., strict_content_type=True)):
++    return data
++
++@app.post("/non-strict")
++async def non_strict_endpoint(data: dict = Body(..., strict_content_type=False)):
++    return data
++
++client = TestClient(app)
++
++def test_strict_content_type():
++    # 1. Valid JSON and correct content-type -> Success
++    response = client.post("/strict", json={"foo": "bar"})
++    assert response.status_code == 200
++    assert response.json() == {"foo": "bar"}
++
++    # 2. Valid JSON but NO content-type -> 415
++    response = client.post("/strict", content='{"foo": "bar"}', headers={})
++    assert response.status_code == 415
++    assert response.json()["detail"] == "Unsupported Media Type"
++
++    # 3. Valid JSON but WRONG content-type -> 415
++    response = client.post("/strict", content='{"foo": "bar"}', headers={"Content-Type": "text/plain"})
++    assert response.status_code == 415
++    assert response.json()["detail"] == "Unsupported Media Type"
++
++    # 4. Valid JSON but compatible content-type (application/vnd.api+json) -> Success
++    response = client.post("/strict", content='{"foo": "bar"}', headers={"Content-Type": "application/vnd.api+json"})
++    assert response.status_code == 200
++    assert response.json() == {"foo": "bar"}
++
++def test_non_strict_content_type():
++    # 1. Valid JSON and correct content-type -> Success
++    response = client.post("/non-strict", json={"foo": "bar"})
++    assert response.status_code == 200
++    assert response.json() == {"foo": "bar"}
++
++    # 2. Valid JSON but NO content-type -> Success (current behavior)
++    response = client.post("/non-strict", content='{"foo": "bar"}', headers={})
++    assert response.status_code == 200
++    assert response.json() == {"foo": "bar"}
++
++    # 3. Valid JSON but WRONG content-type -> Success (current behavior, it will be treated as bytes and then Pydantic will try to parse it if it's a dict)
++    # Wait, if it's not application/json, it's passed as bytes to Pydantic.
++    # If the type is dict, Pydantic might fail if it's bytes.
++    # Let's check.
++    response = client.post("/non-strict", content='{"foo": "bar"}', headers={"Content-Type": "text/plain"})
++    # In the current implementation:
++    # if not application/json, body = body_bytes.
++    # Then it's passed to the endpoint.
++    # If the endpoint expects a dict, Pydantic will try to validate bytes as a dict, which will fail.
++    # So it should be a 422.
++    assert response.status_code == 422
++
++if __name__ == "__main__":
++    try:
++        test_strict_content_type()
++        print("test_strict_content_type passed")
++        test_non_strict_content_type()
++        print("test_non_strict_content_type passed")
++        print("All tests passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
++        import traceback
++        traceback.print_exc()
++        exit(1)

@@ -1,0 +1,66 @@
+diff --git a/fastapi/_compat.py b/fastapi/_compat.py
+index 8ea5bf25..a879e9a8 100644
+--- a/fastapi/_compat.py
++++ b/fastapi/_compat.py
+@@ -568,6 +568,8 @@ def field_annotation_is_sequence(annotation: Union[Type[Any], None]) -> bool:
+             if field_annotation_is_sequence(arg):
+                 return True
+         return False
++    if origin is Annotated:
++        return field_annotation_is_sequence(get_args(annotation)[0])
+     return _annotation_is_sequence(annotation) or _annotation_is_sequence(
+         get_origin(annotation)
+     )
+@@ -589,6 +591,8 @@ def field_annotation_is_complex(annotation: Union[Type[Any], None]) -> bool:
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         return any(field_annotation_is_complex(arg) for arg in get_args(annotation))
++    if origin is Annotated:
++        return field_annotation_is_complex(get_args(annotation)[0])
+ 
+     return (
+         _annotation_is_complex(annotation)
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..7521589c
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,38 @@
++from fastapi import FastAPI, Body, Query
++from fastapi.dependencies.utils import analyze_param
++from typing import Annotated, Union
++from pydantic import BaseModel
++import inspect
++
++class ApplePie(BaseModel):
++    name: str = "Apple Pie"
++
++class PumpkinPie(BaseModel):
++    name: str = "Pumpkin Pie"
++
++# Nested Annotated and Union
++Dessert = Annotated[
++    Annotated[ApplePie, "apple"] | Annotated[PumpkinPie, "pumpkin"],
++    "dessert_metadata",
++]
++
++def test_analyze_param_nested_annotated():
++    from fastapi.params import Body as BodyParam, Query as QueryParam
++    
++    # Simulate a parameter in a path operation function
++    # param_name, annotation, default_value, is_path_param
++    details = analyze_param("dessert", Dessert, inspect.Signature.empty, False)
++    
++    print(f"Field type: {type(details.field)}")
++    
++    assert isinstance(details.field, BodyParam), f"Expected Body, got {type(details.field)}"
++    print("Test passed!")
++
++if __name__ == "__main__":
++    try:
++        test_analyze_param_nested_annotated()
++    except Exception as e:
++        print(f"Test failed: {e}")
++        import traceback
++        traceback.print_exc()
++        exit(1)

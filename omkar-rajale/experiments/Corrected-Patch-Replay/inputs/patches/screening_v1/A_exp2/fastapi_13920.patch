@@ -1,0 +1,148 @@
+diff --git a/fastapi/_compat/shared.py b/fastapi/_compat/shared.py
+index 68b9bbdf..532d7759 100644
+--- a/fastapi/_compat/shared.py
++++ b/fastapi/_compat/shared.py
+@@ -17,6 +17,20 @@ from pydantic.version import VERSION as PYDANTIC_VERSION
+ from starlette.datastructures import UploadFile
+ from typing_extensions import get_args, get_origin
+ 
++def is_typealiastype(tp: Any) -> bool:
++    try:
++        from types import TypeAliasType
++        return isinstance(tp, TypeAliasType)
++    except ImportError:
++        return False
++
++
++def unwrap_type_alias(annotation: Any) -> Any:
++    while is_typealiastype(annotation):
++        annotation = getattr(annotation, "__value__", annotation)
++    return annotation
++
++
+ # Copy from Pydantic: pydantic/_internal/_typing_extra.py
+ if sys.version_info < (3, 10):
+     WithArgsTypes: tuple[Any, ...] = (typing._GenericAlias, types.GenericAlias)  # type: ignore[attr-defined]
+@@ -64,6 +78,7 @@ def _annotation_is_sequence(annotation: Union[type[Any], None]) -> bool:
+ 
+ 
+ def field_annotation_is_sequence(annotation: Union[type[Any], None]) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         for arg in get_args(annotation):
+@@ -88,6 +103,7 @@ def _annotation_is_complex(annotation: Union[type[Any], None]) -> bool:
+ 
+ 
+ def field_annotation_is_complex(annotation: Union[type[Any], None]) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         return any(field_annotation_is_complex(arg) for arg in get_args(annotation))
+@@ -109,6 +125,7 @@ def field_annotation_is_scalar(annotation: Any) -> bool:
+ 
+ 
+ def field_annotation_is_scalar_sequence(annotation: Union[type[Any], None]) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         at_least_one_scalar_sequence = False
+@@ -126,6 +143,7 @@ def field_annotation_is_scalar_sequence(annotation: Union[type[Any], None]) -> b
+ 
+ 
+ def is_bytes_or_nonable_bytes_annotation(annotation: Any) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     if lenient_issubclass(annotation, bytes):
+         return True
+     origin = get_origin(annotation)
+@@ -137,6 +155,7 @@ def is_bytes_or_nonable_bytes_annotation(annotation: Any) -> bool:
+ 
+ 
+ def is_uploadfile_or_nonable_uploadfile_annotation(annotation: Any) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     if lenient_issubclass(annotation, UploadFile):
+         return True
+     origin = get_origin(annotation)
+@@ -148,6 +167,7 @@ def is_uploadfile_or_nonable_uploadfile_annotation(annotation: Any) -> bool:
+ 
+ 
+ def is_bytes_sequence_annotation(annotation: Any) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         at_least_one = False
+@@ -163,6 +183,7 @@ def is_bytes_sequence_annotation(annotation: Any) -> bool:
+ 
+ 
+ def is_uploadfile_sequence_annotation(annotation: Any) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         at_least_one = False
+@@ -192,6 +213,7 @@ def is_pydantic_v1_model_class(cls: Any) -> bool:
+ 
+ 
+ def annotation_is_pydantic_v1(annotation: Any) -> bool:
++    annotation = unwrap_type_alias(annotation)
+     if is_pydantic_v1_model_class(annotation):
+         return True
+     origin = get_origin(annotation)
+diff --git a/repro_type_alias.py b/repro_type_alias.py
+new file mode 100644
+index 00000000..da1ee591
+--- /dev/null
++++ b/repro_type_alias.py
+@@ -0,0 +1,53 @@
++import typing
++from typing import Union, List, Any
++try:
++    from typing import TypeAliasType
++except ImportError:
++    # For Python < 3.12
++    class TypeAliasType:
++        def __init__(self, name, value):
++            self.__name__ = name
++            self.__value__ = value
++        def __repr__(self):
++            return f"TypeAliasType({self.__name__}, {self.__value__})"
++
++from fastapi._compat.shared import (
++    field_annotation_is_sequence,
++    field_annotation_is_complex,
++    field_annotation_is_scalar_sequence,
++    is_bytes_or_nonable_bytes_annotation,
++    is_uploadfile_or_nonable_uploadfile_annotation,
++    is_bytes_sequence_annotation,
++    is_uploadfile_sequence_annotation,
++    annotation_is_pydantic_v1,
++)
++from fastapi import UploadFile
++from pydantic import BaseModel
++
++# Test TypeAliasType
++# Python 3.12 syntax: type MyList = list[int]
++# Using TypeAliasType constructor for compatibility in the script
++MyList = TypeAliasType("MyList", List[int])
++MyComplex = TypeAliasType("MyComplex", List[List[int]])
++MyScalarSeq = TypeAliasType("MyScalarSeq", List[int])
++MyBytes = TypeAliasType("MyBytes", bytes)
++MyUploadFile = TypeAliasType("MyUploadFile", UploadFile)
++MyBytesSeq = TypeAliasType("MyBytesSeq", List[bytes])
++MyUploadFileSeq = TypeAliasType("MyUploadFileSeq", List[UploadFile])
++
++class MyModel(BaseModel):
++    pass
++MyPydanticModel = TypeAliasType("MyPydanticModel", MyModel)
++
++print(f"MyList is sequence: {field_annotation_is_sequence(MyList)} (Expected: True)")
++print(f"MyComplex is complex: {field_annotation_is_complex(MyComplex)} (Expected: True)")
++print(f"MyScalarSeq is scalar sequence: {field_annotation_is_scalar_sequence(MyScalarSeq)} (Expected: True)")
++print(f"MyBytes is bytes: {is_bytes_or_nonable_bytes_annotation(MyBytes)} (Expected: True)")
++print(f"MyUploadFile is uploadfile: {is_uploadfile_or_nonable_uploadfile_annotation(MyUploadFile)} (Expected: True)")
++print(f"MyBytesSeq is bytes sequence: {is_bytes_sequence_annotation(MyBytesSeq)} (Expected: True)")
++print(f"MyUploadFileSeq is uploadfile sequence: {is_uploadfile_sequence_annotation(MyUploadFileSeq)} (Expected: True)")
++print(f"MyPydanticModel is pydantic v1: {annotation_is_pydantic_v1(MyPydanticModel)} (Expected: True)")
++
++# Also test Union of TypeAliasType
++MyUnion = TypeAliasType("MyUnion", Union[List[int], str])
++print(f"MyUnion is sequence: {field_annotation_is_sequence(MyUnion)} (Expected: True)")

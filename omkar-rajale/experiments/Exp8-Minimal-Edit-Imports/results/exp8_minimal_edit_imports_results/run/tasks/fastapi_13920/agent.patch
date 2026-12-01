@@ -1,0 +1,93 @@
+diff --git a/fastapi/_compat/__init__.py b/fastapi/_compat/__init__.py
+index 3dfaf9b7..c7921fc9 100644
+--- a/fastapi/_compat/__init__.py
++++ b/fastapi/_compat/__init__.py
+@@ -4,6 +4,7 @@ from .shared import annotation_is_pydantic_v1 as annotation_is_pydantic_v1
+ from .shared import field_annotation_is_scalar as field_annotation_is_scalar
+ from .shared import is_pydantic_v1_model_class as is_pydantic_v1_model_class
+ from .shared import is_pydantic_v1_model_instance as is_pydantic_v1_model_instance
++from .shared import is_typealiastype as is_typealiastype
+ from .shared import (
+     is_uploadfile_or_nonable_uploadfile_annotation as is_uploadfile_or_nonable_uploadfile_annotation,
+ )
+diff --git a/fastapi/_compat/shared.py b/fastapi/_compat/shared.py
+index 68b9bbdf..e06f311f 100644
+--- a/fastapi/_compat/shared.py
++++ b/fastapi/_compat/shared.py
+@@ -17,6 +17,15 @@ from pydantic.version import VERSION as PYDANTIC_VERSION
+ from starlette.datastructures import UploadFile
+ from typing_extensions import get_args, get_origin
+ 
++try:
++    from typing import TypeAliasType
++except ImportError:
++    try:
++        from typing_extensions import TypeAliasType
++    except ImportError:
++        TypeAliasType = None
++
++
+ # Copy from Pydantic: pydantic/_internal/_typing_extra.py
+ if sys.version_info < (3, 10):
+     WithArgsTypes: tuple[Any, ...] = (typing._GenericAlias, types.GenericAlias)  # type: ignore[attr-defined]
+@@ -87,6 +96,12 @@ def _annotation_is_complex(annotation: Union[type[Any], None]) -> bool:
+     )
+ 
+ 
++def is_typealiastype(obj: Any) -> bool:
++    if TypeAliasType is None:
++        return False
++    return isinstance(obj, TypeAliasType)
++
++
+ def field_annotation_is_complex(annotation: Union[type[Any], None]) -> bool:
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+@@ -95,6 +110,9 @@ def field_annotation_is_complex(annotation: Union[type[Any], None]) -> bool:
+     if origin is Annotated:
+         return field_annotation_is_complex(get_args(annotation)[0])
+ 
++    if is_typealiastype(annotation):
++        return field_annotation_is_complex(getattr(annotation, "__value__", None))
++
+     return (
+         _annotation_is_complex(annotation)
+         or _annotation_is_complex(origin)
+diff --git a/repro_typealias.py b/repro_typealias.py
+new file mode 100644
+index 00000000..2cab6412
+--- /dev/null
++++ b/repro_typealias.py
+@@ -0,0 +1,32 @@
++import typing
++import types
++from fastapi._compat.shared import field_annotation_is_complex, is_typealiastype, TypeAliasType
++
++print(f"TypeAliasType: {TypeAliasType}")
++
++# Test scalar type alias
++type MyInt = int
++print(f"MyInt (int) is typealias: {is_typealiastype(MyInt)}")
++print(f"MyInt (int) is complex: {field_annotation_is_complex(MyInt)}") # Expected: False
++
++# Test complex type alias
++type MyList = list[int]
++print(f"MyList (list[int]) is typealias: {is_typealiastype(MyList)}")
++print(f"MyList (list[int]) is complex: {field_annotation_is_complex(MyList)}") # Expected: True
++
++# Test nested type alias
++type MyNested = MyList
++print(f"MyNested (MyList) is typealias: {is_typealiastype(MyNested)}")
++print(f"MyNested (MyList) is complex: {field_annotation_is_complex(MyNested)}") # Expected: True
++
++# Test Annotated with type alias
++AnnotatedType = typing.Annotated[MyList, "metadata"]
++print(f"Annotated[MyList] is complex: {field_annotation_is_complex(AnnotatedType)}") # Expected: True
++
++# Test Union with type alias
++UnionTypeAlias = typing.Union[MyInt, MyList]
++print(f"Union[MyInt, MyList] is complex: {field_annotation_is_complex(UnionTypeAlias)}") # Expected: True
++
++# Test Union with only scalar type alias
++UnionScalarAlias = typing.Union[MyInt, int]
++print(f"Union[MyInt, int] is complex: {field_annotation_is_complex(UnionScalarAlias)}") # Expected: False

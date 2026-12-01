@@ -1,0 +1,76 @@
+diff --git a/fastapi/_compat.py b/fastapi/_compat.py
+index 8ea5bf25..64f56a94 100644
+--- a/fastapi/_compat.py
++++ b/fastapi/_compat.py
+@@ -589,6 +589,8 @@ def field_annotation_is_complex(annotation: Union[Type[Any], None]) -> bool:
+     origin = get_origin(annotation)
+     if origin is Union or origin is UnionType:
+         return any(field_annotation_is_complex(arg) for arg in get_args(annotation))
++    if origin is Annotated:
++        return field_annotation_is_complex(get_args(annotation)[0])
+ 
+     return (
+         _annotation_is_complex(annotation)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..ab47ba1b
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,57 @@
++
++from fastapi import FastAPI, Body
++from fastapi.testclient import TestClient
++from pydantic import BaseModel, Field
++from typing import Annotated, Union, Literal
++from pydantic import Discriminator
++
++class Dessert(BaseModel):
++    name: str
++
++class IceCream(Dessert):
++    type: Literal["ice_cream"] = "ice_cream"
++    flavor: str
++
++class Cake(Dessert):
++    type: Literal["cake"] = "cake"
++    layers: int
++
++app = FastAPI()
++
++@app.post("/dessert")
++async def create_dessert(
++    dessert: Annotated[
++        Annotated[IceCream, "ice cream"] | Annotated[Cake, "cake"],
++        Discriminator("type")
++    ]
++):
++    return dessert
++
++client = TestClient(app)
++
++def test_discriminated_union_body():
++    # Test with IceCream
++    response = client.post(
++        "/dessert",
++        json={"type": "ice_cream", "name": "Vanilla", "flavor": "Vanilla"}
++    )
++    print(f"IceCream response: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++    # Test with Cake
++    response = client.post(
++        "/dessert",
++        json={"type": "cake", "name": "Chocolate", "layers": 3}
++    )
++    print(f"Cake response: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++if __name__ == "__main__":
++    try:
++        test_discriminated_union_body()
++        print("Test passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
++        import traceback
++        traceback.print_exc()
++        exit(1)
