@@ -1,0 +1,57 @@
+diff --git a/fastapi/_compat/v2.py b/fastapi/_compat/v2.py
+index acd23d84..27ffdeb7 100644
+--- a/fastapi/_compat/v2.py
++++ b/fastapi/_compat/v2.py
+@@ -94,9 +94,12 @@ class ModelField:
+                 warnings.simplefilter(
+                     "ignore", category=UnsupportedFieldAttributeWarning
+                 )
+-            self._type_adapter: TypeAdapter[Any] = TypeAdapter(
+-                Annotated[self.field_info.annotation, self.field_info]
+-            )
++            try:
++                self._type_adapter: TypeAdapter[Any] = TypeAdapter(
++                    Annotated[self.field_info.annotation, self.field_info]
++                )
++            except PydanticSchemaGenerationError:
++                self._type_adapter = TypeAdapter(Any)
+ 
+     def get_default(self) -> Any:
+         if self.field_info.is_required():
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..3926394e
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,31 @@
++
++from fastapi import FastAPI, Body
++from pydantic import BaseModel
++from fastapi.testclient import TestClient
++
++class MyType:
++    def __init__(self, name: str):
++        self.name = name
++
++app = FastAPI()
++
++@app.post("/test")
++async def test_endpoint(a: MyType = Body(...), b: int = Body(...)):
++    return {"a": str(a), "b": b}
++
++client = TestClient(app)
++
++def test_arbitrary_type():
++    # This should work if arbitrary_types_allowed=True is set on BodyModel
++    response = client.post("/test", json={"a": {"name": "test"}, "b": 1})
++    assert response.status_code == 200
++    print(response.json())
++
++if __name__ == "__main__":
++    try:
++        test_arbitrary_type()
++        print("Test passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
++        import traceback
++        traceback.print_exc()

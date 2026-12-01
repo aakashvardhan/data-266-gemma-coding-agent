@@ -1,0 +1,64 @@
+diff --git a/src/httpx/_parsers.py b/src/httpx/_parsers.py
+index 830fccd..9aa1f00 100644
+--- a/src/httpx/_parsers.py
++++ b/src/httpx/_parsers.py
+@@ -375,14 +375,13 @@ class HTTPParser:
+             self.recv_state = State.DONE
+         return body
+ 
+-    def complete(self):
++    def keep_alive(self) -> bool:
+         is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
+         is_keepalive = self.send_keep_alive and self.recv_keep_alive
+ 
+-        if not (is_fully_complete and is_keepalive):
+-            self.close()
+-            return
++        return is_fully_complete and is_keepalive
+ 
++    def reset(self):
+         if self.mode == Mode.CLIENT:
+             self.send_state = State.SEND_METHOD_LINE
+             self.recv_state = State.WAIT
+diff --git a/src/httpx/_server.py b/src/httpx/_server.py
+index 95226d9..d5e7e8c 100644
+--- a/src/httpx/_server.py
++++ b/src/httpx/_server.py
+@@ -51,6 +51,8 @@ class HTTPConnection:
+                         self._send_body(response)
+         except Exception:
+             logger.error("Internal Server Error", exc_info=True)
++        finally:
++            self.close()
+ 
+     def close(self):
+         self._parser.close()
+@@ -89,8 +91,11 @@ class HTTPConnection:
+ 
+     # Start it all over again...
+     def _complete(self):
+-        self._parser.complete
+-        self._idle_expiry = time.monotonic() + self._keepalive_duration
++        if self._parser.keep_alive():
++            self._parser.reset()
++            self._idle_expiry = time.monotonic() + self._keepalive_duration
++        else:
++            self.close()
+ 
+ 
+ class HTTPServer:
+diff --git a/src/httpx/_streams.py b/src/httpx/_streams.py
+index c88a63f..121bf92 100644
+--- a/src/httpx/_streams.py
++++ b/src/httpx/_streams.py
+@@ -127,6 +127,10 @@ class HTTPStream(Stream):
+         return output
+ 
+     def close(self) -> None:
++        while True:
++            chunk = self._next_chunk()
++            if chunk == b'':
++                break
+         self._buffer.close()
+         if self._complete is not None:
+             self._complete()

@@ -1,0 +1,161 @@
+diff --git a/reproduce_bug.py b/reproduce_bug.py
+new file mode 100644
+index 00000000..5927e120
+--- /dev/null
++++ b/reproduce_bug.py
+@@ -0,0 +1,65 @@
++
++from fastapi import FastAPI, Body, Query
++from fastapi.testclient import TestClient
++from typing import Annotated, Union
++from pydantic import BaseModel
++
++# Define some models
++class TypeA(BaseModel):
++    a: str
++
++class TypeB(BaseModel):
++    b: int
++
++app = FastAPI()
++
++@app.post("/test-annotated")
++async def test_annotated(param: Annotated[TypeA, "metadata"]):
++    return param
++
++@app.post("/test-nested-annotated")
++async def test_nested_annotated(param: Annotated[Annotated[TypeA, "meta1"], "meta2"]):
++    return param
++
++@app.post("/test-union-annotated")
++async def test_union_annotated(param: Annotated[Union[TypeA, TypeB], "meta"]):
++    return param
++
++client = TestClient(app)
++
++def test_annotated():
++    # If it's treated as Query, this will fail because it's a POST request and we send body
++    # But FastAPI will expect it in query params.
++    # If it's treated as Body, it will work.
++    response = client.post("/test-annotated", json={"a": "foo"})
++    print(f"test_annotated: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++def test_nested_annotated():
++    response = client.post("/test-nested-annotated", json={"a": "foo"})
++    print(f"test_nested_annotated: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++def test_union_annotated():
++    response = client.post("/test-union-annotated", json={"a": "foo"})
++    print(f"test_union_annotated: {response.status_code}, {response.json()}")
++    assert response.status_code == 200
++
++if __name__ == "__main__":
++    try:
++        test_annotated()
++        print("test_annotated passed")
++    except Exception as e:
++        print(f"test_annotated failed: {e}")
++
++    try:
++        test_nested_annotated()
++        print("test_nested_annotated passed")
++    except Exception as e:
++        print(f"test_nested_annotated failed: {e}")
++
++    try:
++        test_union_annotated()
++        print("test_union_annotated passed")
++    except Exception as e:
++        print(f"test_union_annotated failed: {e}")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..365b7b21
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,84 @@
++from typing import Any, Literal, Annotated
++from pydantic import BaseModel
++from fastapi import FastAPI, Body
++from fastapi.testclient import TestClient
++
++class Pie(BaseModel):
++    time_to_cook: int
++    num_ingredients: int
++
++class ApplePie(Pie):
++    fruit: Literal["apple"] = "apple"
++
++class PumpkinPie(Pie):
++    filling: Literal["pumpkin"] = "pumpkin"
++
++def get_discriminator_value(v: Any) -> str:
++    if isinstance(v, dict):
++        return v.get("fruit", v.get("filling"))
++    return getattr(v, "fruit", getattr(v, "filling", None))
++
++# This is the problematic type
++# Note: Tag and Discriminator are likely from pydantic or some other library, 
++# but the problem statement says "tagged discriminated union". 
++# In Pydantic v2, Discriminator is used. 
++# Wait, the example uses Tag("apple") and Discriminator(get_discriminator_value).
++# Let's check where Tag and Discriminator come from. 
++# Actually, Pydantic v2 uses Annotated[Union[...], Discriminator(...)]
++# But the example shows Annotated[Annotated[ApplePie, Tag("apple")] | Annotated[PumpkinPie, Tag("pumpkin")], Discriminator(get_discriminator_value)]
++# I need to know where Tag and Discriminator are imported from.
++# Looking at the example again, it doesn't show imports for Tag and Discriminator.
++# In Pydantic v2, it's `pydantic.types.Discriminator` or `pydantic.Field`.
++# Actually, Pydantic v2 has `Discriminator` in `pydantic`.
++# Let's try to see if they are available in pydantic.
++
++try:
++    from pydantic import Discriminator
++except ImportError:
++    # For older pydantic versions or different locations
++    from pydantic.types import Discriminator
++
++# Tag is not a standard Pydantic thing. Maybe it's a custom class or from another library?
++# Wait, the problem statement says "tagged discriminated union".
++# Let's look at the example again.
++# Dessert = Annotated[
++#     Annotated[ApplePie, Tag("apple")] | Annotated[PumpkinPie, Tag("pumpkin")],
++#     Discriminator(get_discriminator_value),
++# ]
++# If Tag is not defined, this will fail.
++# Let's define a dummy Tag class for now if it's just used as metadata.
++
++class Tag:
++    def __init__(self, value):
++        self.value = value
++
++app = FastAPI()
++
++@app.post("/dessert")
++async def dinner(dessert: Annotated[
++    Annotated[ApplePie, Tag("apple")] | Annotated[PumpkinPie, Tag("pumpkin")],
++    Discriminator(get_discriminator_value),
++]) -> dict[str, Any]:
++    return dessert.model_dump()
++
++client = TestClient(app)
++
++def test_discriminated_union_body():
++    # This should be recognized as a body parameter
++    response = client.post("/dessert", json={"fruit": "apple", "time_to_cook": 30, "num_ingredients": 5})
++    assert response.status_code == 200
++    assert response.json() == {"fruit": "apple", "time_to_cook": 30, "num_ingredients": 5}
++
++    response = client.post("/dessert", json={"filling": "pumpkin", "time_to_cook": 60, "num_ingredients": 10})
++    assert response.status_code == 200
++    assert response.json() == {"filling": "pumpkin", "time_to_cook": 60, "num_ingredients": 10}
++
++if __name__ == "__main__":
++    try:
++        test_discriminated_union_body()
++        print("Test passed!")
++    except Exception as e:
++        print(f"Test failed: {e}")
++        import traceback
++        traceback.print_exc()
++        exit(1)

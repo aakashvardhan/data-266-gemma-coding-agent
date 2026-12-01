@@ -1,0 +1,184 @@
+diff --git a/fastapi/dependencies/models.py b/fastapi/dependencies/models.py
+index af168a17..24c100f9 100644
+--- a/fastapi/dependencies/models.py
++++ b/fastapi/dependencies/models.py
+@@ -110,6 +110,8 @@ class Dependant:
+             _impartial(self.call)
+         ) or inspect.isgeneratorfunction(_unwrapped_call(self.call)):
+             return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
+         dunder_call = getattr(_impartial(self.call), "__call__", None)  # noqa: B004
+         if dunder_call is None:
+             return False  # pragma: no cover
+@@ -134,6 +136,8 @@ class Dependant:
+             _impartial(self.call)
+         ) or inspect.isasyncgenfunction(_unwrapped_call(self.call)):
+             return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
+         dunder_call = getattr(_impartial(self.call), "__call__", None)  # noqa: B004
+         if dunder_call is None:
+             return False  # pragma: no cover
+@@ -162,6 +166,8 @@ class Dependant:
+             _unwrapped_call(self.call)
+         ):
+             return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
+         dunder_call = getattr(_impartial(self.call), "__call__", None)  # noqa: B004
+         if dunder_call is None:
+             return False  # pragma: no cover
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..29c0b919
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,147 @@
++
++import inspect
++from dataclasses import dataclass, field
++from typing import Any, Callable, List, Optional, Union
++from functools import cached_property, partial
++import asyncio
++
++# Mocking the environment from fastapi/dependencies/models.py
++def _unwrapped_call(call: Optional[Callable[..., Any]]) -> Any:
++    if call is None:
++        return call
++    # Simplified unwrap for reproduction
++    return call
++
++def _impartial(func: Callable[..., Any]) -> Callable[..., Any]:
++    while isinstance(func, partial):
++        func = func.func
++    return func
++
++@dataclass
++class Dependant:
++    call: Optional[Callable[..., Any]] = None
++
++    @cached_property
++    def is_gen_callable(self) -> bool:
++        if self.call is None:
++            return False
++        if inspect.isgeneratorfunction(
++            _impartial(self.call)
++        ) or inspect.isgeneratorfunction(_unwrapped_call(self.call)):
++            return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
++        dunder_call = getattr(_impartial(self.call), "__call__", None)
++        if dunder_call is None:
++            return False
++        if inspect.isgeneratorfunction(
++            _impartial(dunder_call)
++        ) or inspect.isgeneratorfunction(_unwrapped_call(dunder_call)):
++            return True
++        dunder_unwrapped_call = getattr(_unwrapped_call(self.call), "__call__", None)
++        if dunder_unwrapped_call is None:
++            return False
++        if inspect.isgeneratorfunction(
++            _impartial(dunder_unwrapped_call)
++        ) or inspect.isgeneratorfunction(_unwrapped_call(dunder_unwrapped_call)):
++            return True
++        return False
++
++    @cached_property
++    def is_async_gen_callable(self) -> bool:
++        if self.call is None:
++            return False
++        if inspect.isasyncgenfunction(
++            _impartial(self.call)
++        ) or inspect.isasyncgenfunction(_unwrapped_call(self.call)):
++            return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
++        dunder_call = getattr(_impartial(self.call), "__call__", None)
++        if dunder_call is None:
++            return False
++        if inspect.isasyncgenfunction(
++            _impartial(dunder_call)
++        ) or inspect.isasyncgenfunction(_unwrapped_call(dunder_call)):
++            return True
++        dunder_unwrapped_call = getattr(_unwrapped_call(self.call), "__call__", None)
++        if dunder_unwrapped_call is None:
++            return False
++        if inspect.isasyncgenfunction(
++            _impartial(dunder_unwrapped_call)
++        ) or inspect.isasyncgenfunction(_unwrapped_call(dunder_unwrapped_call)):
++            return True
++        return False
++
++    @cached_property
++    def is_coroutine_callable(self) -> bool:
++        iscoroutinefunction = asyncio.iscoroutinefunction
++        
++        if self.call is None:
++            return False
++        if inspect.isroutine(_impartial(self.call)) and iscoroutinefunction(
++            _impartial(self.call)
++        ):
++            return True
++        if inspect.isroutine(_unwrapped_call(self.call)) and iscoroutinefunction(
++            _unwrapped_call(self.call)
++        ):\n            return True\n        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):\n            return False\n        dunder_call = getattr(_impartial(self.call), \"__call__\", None)\n        if dunder_call is None:
++            return False
++        if iscoroutinefunction(_impartial(dunder_call)) or iscoroutinefunction(
++            _unwrapped_call(dunder_call)
++        ):
++            return True
++        dunder_unwrapped_call = getattr(_unwrapped_call(self.call), "__call__", None)
++        if dunder_unwrapped_call is None:
++            return False
++        if iscoroutinefunction(
++            _impartial(dunder_unwrapped_call)
++        ) or iscoroutinefunction(_unwrapped_call(dunder_unwrapped_call)):
++            return True
++        return False
++
++class MyGenClass:
++    def __call__(self):
++        yield 1
++
++class MyAsyncGenClass:
++    async def __call__(self):
++        yield 1
++
++class MyCoroutineClass:
++    async def __call__(self):
++        return 1
++
++def test_repro():
++    # Test generator class
++    dep_gen = Dependant(call=MyGenClass)
++    print(f"MyGenClass is_gen_callable: {dep_gen.is_gen_callable}") # Expected: False, Actual: True
++    
++    # Test async generator class
++    dep_async_gen = Dependant(call=MyAsyncGenClass)
++    print(f"MyAsyncGenClass is_async_gen_callable: {dep_async_gen.is_async_gen_callable}") # Expected: False, Actual: True
++    
++    # Test coroutine class
++    dep_coro = Dependant(call=MyCoroutineClass)
++    print(f"MyCoroutineClass is_coroutine_callable: {dep_coro.is_coroutine_callable}") # Expected: False, Actual: True
++
++    # Test actual generator function
++    def my_gen():
++        yield 1
++    dep_gen_fn = Dependant(call=my_gen)
++    print(f"my_gen is_gen_callable: {dep_gen_fn.is_gen_callable}") # Expected: True
++
++    # Test actual async generator function
++    async def my_async_gen():
++        yield 1
++    dep_async_gen_fn = Dependant(call=my_async_gen)
++    print(f"my_async_gen is_async_gen_callable: {dep_async_gen_fn.is_async_gen_callable}") # Expected: True
++
++    # Test actual coroutine function
++    async def my_coro():
++        return 1
++    dep_coro_fn = Dependant(call=my_coro)
++    print(f"my_coro is_coroutine_callable: {dep_coro_fn.is_coroutine_callable}") # Expected: True
++
++if __name__ == "__main__":
++    test_repro()
