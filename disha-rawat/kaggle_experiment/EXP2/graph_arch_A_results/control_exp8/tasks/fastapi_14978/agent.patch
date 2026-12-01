@@ -1,0 +1,137 @@
+diff --git a/fastapi/params.py b/fastapi/params.py
+index 68f98708..0be27c59 100644
+--- a/fastapi/params.py
++++ b/fastapi/params.py
+@@ -476,6 +476,7 @@ class Body(FieldInfo):  # type: ignore[misc]
+         annotation: Any | None = None,
+         embed: bool | None = None,
+         media_type: str = "application/json",
++        strict_content_type: bool | None = None,
+         alias: str | None = None,
+         alias_priority: int | None = _Unset,
+         validation_alias: str | AliasPath | AliasChoices | None = None,
+@@ -517,6 +518,7 @@ class Body(FieldInfo):  # type: ignore[misc]
+     ):
+         self.embed = embed
+         self.media_type = media_type
++        self.strict_content_type = strict_content_type
+         if example is not _Unset:
+             warnings.warn(
+                 "`example` has been deprecated, please use `examples` instead",
+diff --git a/fastapi/routing.py b/fastapi/routing.py
+index 528c9629..3ebaaf7c 100644
+--- a/fastapi/routing.py
++++ b/fastapi/routing.py
+@@ -369,15 +369,25 @@ def get_request_handler(
+                     if body_bytes:
+                         json_body: Any = Undefined
+                         content_type_value = request.headers.get("content-type")
+-                        if not content_type_value:
+-                            json_body = await request.json()
++                        strict_content_type = False
++                        media_type = "application/json"
++                        if isinstance(body_field.field_info, params.Body):
++                            strict_content_type = body_field.field_info.strict_content_type
++                            media_type = body_field.field_info.media_type
++
++                        if strict_content_type:
++                            if content_type_value == media_type:
++                                json_body = await request.json()
+                         else:
+-                            message = email.message.Message()
+-                            message["content-type"] = content_type_value
+-                            if message.get_content_maintype() == "application":
+-                                subtype = message.get_content_subtype()
+-                                if subtype == "json" or subtype.endswith("+json"):
+-                                    json_body = await request.json()
++                            if not content_type_value:
++                                json_body = await request.json()
++                            else:
++                                message = email.message.Message()
++                                message["content-type"] = content_type_value
++                                if message.get_content_maintype() == "application":
++                                    subtype = message.get_content_subtype()
++                                    if subtype == "json" or subtype.endswith("+json"):
++                                        json_body = await request.json()
+                         if json_body != Undefined:
+                             body = json_body
+                         else:
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..39cde8fa
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,73 @@
++from fastapi import FastAPI, Body
++from fastapi.testclient import TestClient
++from pydantic import BaseModel
++
++app = FastAPI()
++
++class Item(BaseModel):
++    name: str
++
++@app.post("/lenient")
++async def lenient_endpoint(item: Item = Body(..., strict_content_type=False)):
++    return item
++
++@app.post("/strict")
++async def strict_endpoint(item: Item = Body(..., strict_content_type=True)):
++    return item
++
++client = TestClient(app)
++
++def test_lenient():
++    # No content-type
++    response = client.post("/lenient", content='{"name": "foo"}', headers={})
++    assert response.status_code == 200
++    assert response.json() == {"name": "foo"}
++
++    # application/json
++    response = client.post("/lenient", content='{"name": "foo"}', headers={"content-type": "application/json"})
++    assert response.status_code == 200
++    assert response.json() == {"name": "foo"}
++
++    # application/vnd.api+json
++    response = client.post("/lenient", content='{"name": "foo"}', headers={"content-type": "application/vnd.api+json"})
++    assert response.status_code == 200
++    assert response.json() == {"name": "foo"}
++
++    # text/plain
++    response = client.post("/lenient", content='{"name": "foo"}', headers={"content-type": "text/plain"})
++    assert response.status_code == 422 # Should fail validation because it's bytes, not a dict
++
++def test_strict():
++    # No content-type
++    response = client.post("/strict", content='{"name": "foo"}', headers={})
++    assert response.status_code == 422 # Should fail because strict_content_type=True and no content-type
++
++    # application/json
++    response = client.post("/strict", content='{"name": "foo"}', headers={"content-type": "application/json"})
++    assert response.status_code == 200
++    assert response.json() == {"name": "foo"}
++
++    # application/vnd.api+json
++    response = client.post("/strict", content='{"name": "foo"}', headers={"content-type": "application/vnd.api+json"})
++    assert response.status_code == 422 # Should fail because not exactly application/json
++
++    # text/plain
++    response = client.post("/strict", content='{"name": "foo"}', headers={"content-type": "text/plain"})
++    assert response.status_code == 422
++
++if __name__ == "__main__":
++    try:
++        test_lenient()
++        print("test_lenient passed")
++    except Exception as e:
++        print(f"test_lenient failed: {e}")
++        import traceback
++        traceback.print_exc()
++
++    try:
++        test_strict()
++        print("test_strict passed")
++    except Exception as e:
++        print(f"test_strict failed: {e}")
++        import traceback
++        traceback.print_exc()

@@ -1,0 +1,133 @@
+diff --git a/fastapi/dependencies/utils.py b/fastapi/dependencies/utils.py
+index 0f25a3c3..4b6981d7 100644
+--- a/fastapi/dependencies/utils.py
++++ b/fastapi/dependencies/utils.py
+@@ -791,9 +791,16 @@ def request_params_to_args(
+         processed_keys.add(alias or field.alias)
+         processed_keys.add(field.name)
+ 
+-    for key, value in received_params.items():
++    for key in received_params.keys():
+         if key not in processed_keys:
+-            params_to_process[key] = value
++            if hasattr(received_params, "getlist"):
++                param_values = received_params.getlist(key)
++                if len(param_values) == 1:
++                    params_to_process[key] = param_values[0]
++                else:
++                    params_to_process[key] = param_values
++            else:
++                params_to_process[key] = received_params[key]
+ 
+     if single_not_embedded_field:
+         field_info = first_field.field_info
+@@ -903,9 +910,13 @@ async def _extract_form_body(
+         if value is not None:
+             values[field.alias] = value
+     field_aliases = {field.alias for field in body_fields}
+-    for key, value in received_body.items():
++    for key in received_body.keys():
+         if key not in field_aliases:
+-            values[key] = value
++            param_values = received_body.getlist(key)
++            if len(param_values) == 1:
++                values[key] = param_values[0]
++            else:
++                values[key] = param_values
+     return values
+ 
+ 
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..be6ff1a1
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,41 @@
++
++from fastapi import FastAPI, Form
++from fastapi.testclient import TestClient
++from pydantic import BaseModel, Extra
++
++app = FastAPI()
++
++class MyModel(BaseModel):
++    name: str
++    
++    class Config:
++        extra = Extra.allow
++
++@app.post("/test")
++async def test_endpoint(data: MyModel = Form(...)):
++    return data
++
++client = TestClient(app)
++
++def test_extra_params_multi_value():
++    # Send 'extra' parameter multiple times
++    response = client.post(
++        "/test",
++        data={
++            "name": "test",
++            "extra": ["value1", "value2"]
++        }
++    )
++    print(f"Response: {response.json()}")
++    assert response.status_code == 200
++    # We expect 'extra' to be ['value1', 'value2']
++    assert response.json().get("extra") == ["value1", "value2"]
++
++if __name__ == "__main__":
++    try:
++        test_extra_params_multi_value()
++        print("Test passed!")
++    except AssertionError as e:
++        print(f"Test failed: {e}")
++    except Exception as e:
++        print(f"An error occurred: {e}")
+diff --git a/reproduce_query_issue.py b/reproduce_query_issue.py
+new file mode 100644
+index 00000000..ddf7fd54
+--- /dev/null
++++ b/reproduce_query_issue.py
+@@ -0,0 +1,41 @@
++
++from fastapi import FastAPI, Query
++from fastapi.testclient import TestClient
++from pydantic import BaseModel, Extra
++
++app = FastAPI()
++
++class MyQueryModel(BaseModel):
++    name: str
++    
++    class Config:
++        extra = Extra.allow
++
++@app.get("/test")
++async def test_endpoint(data: MyQueryModel = Query(...)):
++    return data
++
++client = TestClient(app)
++
++def test_extra_query_params_multi_value():
++    # Send 'extra' parameter multiple times in query string
++    response = client.get(
++        "/test",
++        params={
++            "name": "test",
++            "extra": ["value1", "value2"]
++        }
++    )
++    print(f"Response: {response.json()}")
++    assert response.status_code == 200
++    # We expect 'extra' to be ['value1', 'value2']
++    assert response.json().get("extra") == ["value1", "value2"]
++
++if __name__ == "__main__":
++    try:
++        test_extra_query_params_multi_value()
++        print("Test passed!")
++    except AssertionError as e:
++        print(f"Test failed: {e}")
++    except Exception as e:
++        print(f"An error occurred: {e}")

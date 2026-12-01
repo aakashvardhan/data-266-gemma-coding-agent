@@ -1,0 +1,106 @@
+diff --git a/fastapi/dependencies/models.py b/fastapi/dependencies/models.py
+index af168a17..24c100f9 100644
+--- a/fastapi/dependencies/models.py
++++ b/fastapi/dependencies/models.py
+@@ -110,6 +110,8 @@ class Dependant:
+             _impartial(self.call)
+         ) or inspect.isgeneratorfunction(_unwrapped_call(self.call)):
+             return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
+         dunder_call = getattr(_impartial(self.call), "__call__", None)  # noqa: B004
+         if dunder_call is None:
+             return False  # pragma: no cover
+@@ -134,6 +136,8 @@ class Dependant:
+             _impartial(self.call)
+         ) or inspect.isasyncgenfunction(_unwrapped_call(self.call)):
+             return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
+         dunder_call = getattr(_impartial(self.call), "__call__", None)  # noqa: B004
+         if dunder_call is None:
+             return False  # pragma: no cover
+@@ -162,6 +166,8 @@ class Dependant:
+             _unwrapped_call(self.call)
+         ):
+             return True
++        if inspect.isclass(_impartial(self.call)) or inspect.isclass(_unwrapped_call(self.call)):
++            return False
+         dunder_call = getattr(_impartial(self.call), "__call__", None)  # noqa: B004
+         if dunder_call is None:
+             return False  # pragma: no cover
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 00000000..a2baadf9
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,69 @@
++
++import inspect
++from fastapi.dependencies.models import Dependant
++
++def is_coroutine_function(func):
++    try:
++        from inspect import iscoroutinefunction
++    except ImportError:
++        from asyncio import iscoroutinefunction
++    return iscoroutinefunction(func)
++
++class MyCallable:
++    async def __call__(self, *args, **kwargs):
++        return 1
++
++class MyGenCallable:
++    def __call__(self, *args, **kwargs):
++        yield 1
++
++class MyAsyncGenCallable:
++    async def __call__(self, *args, **kwargs):
++        yield 1
++
++def test_coroutine():
++    # Case 1: Class as dependency
++    dep = Dependant(call=MyCallable)
++    print(f"Class dependency is_coroutine_callable: {dep.is_coroutine_callable}")
++    assert dep.is_coroutine_callable is False
++
++    # Case 2: Instance as dependency
++    instance = MyCallable()
++    dep_inst = Dependant(call=instance)
++    print(f"Instance dependency is_coroutine_callable: {dep_inst.is_coroutine_callable}")
++    assert dep_inst.is_coroutine_callable is True
++
++def test_gen():
++    # Case 1: Class as dependency
++    dep = Dependant(call=MyGenCallable)
++    print(f"Class dependency is_gen_callable: {dep.is_gen_callable}")
++    assert dep.is_gen_callable is False
++
++    # Case 2: Instance as dependency
++    instance = MyGenCallable()
++    dep_inst = Dependant(call=instance)
++    print(f"Instance dependency is_gen_callable: {dep_inst.is_gen_callable}")
++    assert dep_inst.is_gen_callable is True
++
++def test_async_gen():
++    # Case 1: Class as dependency
++    dep = Dependant(call=MyAsyncGenCallable)
++    print(f"Class dependency is_async_gen_callable: {dep.is_async_gen_callable}")
++    assert dep.is_async_gen_callable is False
++
++    # Case 2: Instance as dependency
++    instance = MyAsyncGenCallable()
++    dep_inst = Dependant(call=instance)
++    print(f"Instance dependency is_async_gen_callable: {dep_inst.is_async_gen_callable}")
++    assert dep_inst.is_async_gen_callable is True
++
++if __name__ == "__main__":
++    try:
++        test_coroutine()
++        test_gen()
++        test_async_gen()
++        print("All tests passed!")
++    except AssertionError as e:
++        print(f"Test failed: {e}")
++    except Exception as e:
++        print(f"An error occurred: {e}")

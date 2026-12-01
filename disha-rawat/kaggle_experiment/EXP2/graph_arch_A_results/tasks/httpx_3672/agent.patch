@@ -1,0 +1,48 @@
+diff --git a/src/httpx/_parsers.py b/src/httpx/_parsers.py
+index 830fccd..f6f7f81 100644
+--- a/src/httpx/_parsers.py
++++ b/src/httpx/_parsers.py
+@@ -375,15 +375,22 @@ class HTTPParser:
+             self.recv_state = State.DONE
+         return body
+ 
+-    def complete(self):
+-        is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
+-        is_keepalive = self.send_keep_alive and self.recv_keep_alive
++    @property
++    def keep_alive(self) -> bool:
++        return self.send_keep_alive and self.recv_keep_alive
++
++    def reset(self):
++        if self.keep_alive and self.mode == Mode.SERVER and self.recv_state == State.RECV_BODY:
++            while self.recv_body():
++                pass
+ 
+-        if not (is_fully_complete and is_keepalive):
++        is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
++        if not (is_fully_complete and self.keep_alive):
+             self.close()
+             return
+ 
+         if self.mode == Mode.CLIENT:
++
+             self.send_state = State.SEND_METHOD_LINE
+             self.recv_state = State.WAIT
+         else:
+diff --git a/src/httpx/_server.py b/src/httpx/_server.py
+index 95226d9..8285f0f 100644
+--- a/src/httpx/_server.py
++++ b/src/httpx/_server.py
+@@ -49,8 +49,12 @@ class HTTPConnection:
+                     else:
+                         self._send_head(response)
+                         self._send_body(response)
++        except KeyboardInterrupt:
++            pass
+         except Exception:
+             logger.error("Internal Server Error", exc_info=True)
++        finally:
++            self.close()
+ 
+     def close(self):
+         self._parser.close()
