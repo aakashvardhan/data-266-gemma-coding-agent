@@ -1,0 +1,7 @@
+# Recovered experiment 3 evidence
+
+The downloaded file was named `experiment-02 (1).ipynb`, but its code and validation outputs identify experiment 3: 12,288 output tokens and 4,096 thinking tokens. The supplied notebook is preserved unchanged as `executed.ipynb`.
+
+The 24-task metrics CSV and summary were extracted from its rendered tables. Displayed error strings may be truncated. The original full task logs, runtime metadata, source patches, and ZIP have not been recovered locally. The saved final cell confirms `/kaggle/working/submission.zip` was generated, but the file bytes are not embedded in the notebook.
+
+Experiment 3 resolved the same seven tasks as experiment 2. Empty patches fell from five to two and agent timeouts from thirteen to eleven. Total evaluation time increased by about 44 seconds. This run alone does not establish a resolution-rate improvement. A context-window error remains in the logs, and one task's verification returned exit code 124. No model evaluation was rerun. After the user requested recovery, `repackage_submission.ipynb` was executed in a Jupyter kernel to regenerate the experiment-root `submission.zip` using the baseline packaging flow. Its source files match the supplied uploaded `sample_submission.zip` byte-for-byte. The receipt in `regenerated_submission.json` records hashes and validation limits; the lost original ZIP bytes were not recovered.

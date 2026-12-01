@@ -1,0 +1,323 @@
+TASK: fastapi_14986
+METRICS:
+{
+  "instance_id": "fastapi_14986",
+  "resolved": "False",
+  "duration": "250.970175",
+  "patch_chars": "1000",
+  "patch_status": "PATCH",
+  "agent_timed_out": "True",
+  "exit_code": "1",
+  "tool_calls": "12",
+  "errors_display": "[Agent exceeded session timeout (4.0 min)]"
+}
+
+PROBLEM:
+♻️ Refactor logic to handle OpenAPI and Swagger UI escaping data
+
+♻️ Refactor logic to handle OpenAPI and Swagger UI escaping data
+
+OpenAPI, do not store `root_path` in servers: the only way this could be a problem is if there was a misconfigured proxy that somehow allowed an attacker client to set `x-forwarded-*` headers and passed them along. For a proxy (or server) to do this, it normally has to be intentionally/explicitly misconfigured. But again, doesn't hurt to have it there.
+
+Escape Swagger UI configs: I wouldn't consider this really important, the Swagger UI logic takes only data from the same developer building the app, I don't see a feasible scenario where this could be a problem, but probably also doesn't hurt much to have it there.
+
+---
+
+I received several "security reports" with this, I suspect some automated scanning tool that checks any JSON inside of HTML or similar. I don't consider these security issues, but also think it's probably fine to have these changes.
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/fastapi/applications.py
++++ b/fastapi/applications.py
+@@ -1101,16 +1101,18 @@ def openapi(self) -> dict[str, Any]:
+ 
+     def setup(self) -> None:
+         if self.openapi_url:
+-            urls = (server_data.get("url") for server_data in self.servers)
+-            server_urls = {url for url in urls if url}
+ 
+             async def openapi(req: Request) -> JSONResponse:
+                 root_path = req.scope.get("root_path", "").rstrip("/")
+-                if root_path not in server_urls:
+-                    if root_path and self.root_path_in_servers:
+-                        self.servers.insert(0, {"url": root_path})
+-                        server_urls.add(root_path)
+-                return JSONResponse(self.openapi())
++                schema = self.openapi()
++                if root_path and self.root_path_in_servers:
++                    server_urls = {s.get("url") for s in schema.get("servers", [])}
++                    if root_path not in server_urls:
++                        schema = dict(schema)
++                        schema["servers"] = [{"url": root_path}] + schema.get(
++                            "servers", []
++                        )
++                return JSONResponse(schema)
+ 
+             self.add_route(self.openapi_url, openapi, include_in_schema=False)
+         if self.openapi_url and self.docs_url:
+--- a/fastapi/openapi/docs.py
++++ b/fastapi/openapi/docs.py
+@@ -5,6 +5,20 @@
+ from fastapi.encoders import jsonable_encoder
+ from starlette.responses import HTMLResponse
+ 
++
++def _html_safe_json(value: Any) -> str:
++    """Serialize a value to JSON with HTML special characters escaped.
++
++    This prevents injection when the JSON is embedded inside a <script> tag.
++    """
++    return (
++        json.dumps(value)
++        .replace("<", "\\u003c")
++        .replace(">", "\\u003e")
++        .replace("&", "\\u0026")
++    )
++
++
+ swagger_ui_default_parameters: Annotated[
+     dict[str, Any],
+     Doc(
+@@ -155,7 +169,7 @@ def get_swagger_ui_html(
+     """
+ 
+     for key, value in current_swagger_ui_parameters.items():
+-        html += f"{json.dumps(key)}: {json.dumps(jsonable_encoder(value))},\n"
++        html += f"{_html_safe_json(key)}: {_html_safe_json(jsonable_encoder(value))},\n"
+ 
+     if oauth2_redirect_url:
+         html += f"oauth2RedirectUrl: window.location.origin + '{oauth2_redirect_url}',"
+@@ -169,7 +183,7 @@ def get_swagger_ui_html(
+ 
+     if init_oauth:
+         html += f"""
+-        ui.initOAuth({json.dumps(jsonable_encoder(init_oauth))})
++        ui.initOAuth({_html_safe_json(jsonable_encoder(init_oauth))})
+         """
+ 
+     html += """
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_openapi_cache_root_path.py
++++ b/tests/test_openapi_cache_root_path.py
+@@ -0,0 +1,75 @@
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++
++def test_root_path_does_not_persist_across_requests():
++    app = FastAPI()
++
++    @app.get("/")
++    def read_root():  # pragma: no cover
++        return {"ok": True}
++
++    # Attacker request with a spoofed root_path
++    attacker_client = TestClient(app, root_path="/evil-api")
++    response1 = attacker_client.get("/openapi.json")
++    data1 = response1.json()
++    assert any(s.get("url") == "/evil-api" for s in data1.get("servers", []))
++
++    # Subsequent legitimate request with no root_path
++    clean_client = TestClient(app)
++    response2 = clean_client.get("/openapi.json")
++    data2 = response2.json()
++    servers = [s.get("url") for s in data2.get("servers", [])]
++    assert "/evil-api" not in servers
++
++
++def test_multiple_different_root_paths_do_not_accumulate():
++    app = FastAPI()
++
++    @app.get("/")
++    def read_root():  # pragma: no cover
++        return {"ok": True}
++
++    for prefix in ["/path-a", "/path-b", "/path-c"]:
++        c = TestClient(app, root_path=prefix)
++        c.get("/openapi.json")
++
++    # A clean request should not have any of them
++    clean_client = TestClient(app)
++    response = clean_client.get("/openapi.json")
++    data = response.json()
++    servers = [s.get("url") for s in data.get("servers", [])]
++    for prefix in ["/path-a", "/path-b", "/path-c"]:
++        assert prefix not in servers, (
++            f"root_path '{prefix}' leaked into clean request: {servers}"
++        )
++
++
++def test_legitimate_root_path_still_appears():
++    app = FastAPI()
++
++    @app.get("/")
++    def read_root():  # pragma: no cover
++        return {"ok": True}
++
++    client = TestClient(app, root_path="/api/v1")
++    response = client.get("/openapi.json")
++    data = response.json()
++    servers = [s.get("url") for s in data.get("servers", [])]
++    assert "/api/v1" in servers
++
++
++def test_configured_servers_not_mutated():
++    configured_servers = [{"url": "https://prod.example.com"}]
++    app = FastAPI(servers=configured_servers)
++
++    @app.get("/")
++    def read_root():  # pragma: no cover
++        return {"ok": True}
++
++    # Request with a rogue root_path
++    attacker_client = TestClient(app, root_path="/evil")
++    attacker_client.get("/openapi.json")
++
++    # The original servers list must be untouched
++    assert configured_servers == [{"url": "https://prod.example.com"}]
+--- a/tests/test_swagger_ui_escape.py
++++ b/tests/test_swagger_ui_escape.py
+@@ -0,0 +1,37 @@
++from fastapi.openapi.docs import get_swagger_ui_html
++
++
++def test_init_oauth_html_chars_are_escaped():
++    xss_payload = "Evil</script><script>alert(1)</script>"
++    html = get_swagger_ui_html(
++        openapi_url="/openapi.json",
++        title="Test",
++        init_oauth={"appName": xss_payload},
++    )
++    body = html.body.decode()
++
++    assert "</script><script>" not in body
++    assert "\\u003c/script\\u003e\\u003cscript\\u003e" in body
++
++
++def test_swagger_ui_parameters_html_chars_are_escaped():
++    html = get_swagger_ui_html(
++        openapi_url="/openapi.json",
++        title="Test",
++        swagger_ui_parameters={"customKey": "<img src=x onerror=alert(1)>"},
++    )
++    body = html.body.decode()
++    assert "<img src=x onerror=alert(1)>" not in body
++    assert "\\u003cimg" in body
++
++
++def test_normal_init_oauth_still_works():
++    html = get_swagger_ui_html(
++        openapi_url="/openapi.json",
++        title="Test",
++        init_oauth={"clientId": "my-client", "appName": "My App"},
++    )
++    body = html.body.decode()
++    assert '"clientId": "my-client"' in body
++    assert '"appName": "My App"' in body
++    assert "ui.initOAuth" in body
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository fastapi/fastapi.
+  [   4.7s] 💭 (393 chars) "The user wants to refactor logic to handle OpenAPI and Swagger UI escaping data.
+Specifically:
+1. OpenAPI: Do not store ..."
+  [   4.7s] 📖 read_file (fastapi/openapi/utils.py)
+  [   4.7s]   ✓ {'status': 'ok', 'filepath': 'fastapi/openapi/utils.py', 'content': 'import copy\nimport 
+http.client\nimport inspect\nim…
+  [   7.9s] 💭 (149 chars) "I need to find where `root_path` is handled in `fastapi/openapi/utils.py` or 
+`fastapi/openapi/docs.py`.
+Let's search for..."
+  [   7.9s] 🔧 run_command grep -r "root_path" fastapi/openapi
+  [   8.0s]   → error (exit 0): 
+  [  10.2s] 💭 (165 chars) "Wait, `grep` might have failed because it didn't find anything or some other reason. 
+Let me try `grep -r "root_path" .` ..."
+  [  10.2s] 🔧 run_command grep -r "root_path" . | head -n 20
+  [  10.4s]   → ./fastapi/applications.py:                (`root_path`) if it's different from `/`.
+  [  12.8s] 💭 (157 chars) "It seems `root_path` is handled in `fastapi/applications.py`.
+
+Let's look at `fastapi/applications.py` around the lines ..."
+  [  12.8s] 📖 read_file (fastapi/applications.py)
+  [  12.8s]   ✓ {'status': 'ok', 'filepath': 'fastapi/applications.py', 'content': 'from collections.abc import 
+Awaitable, Callable, Cor…
+  [  16.3s] 💭 (177 chars) "I need to find the `__init__` method and the part where `root_path` and 
+`root_path_in_servers` are handled.
+Let's search..."
+  [  16.3s] 🔧 run_command grep -n "root_path_in_servers" fastapi/applications.py
+  [  16.3s]   → 663:        root_path_in_servers: Annotated[
+  [  18.2s] 💭 (53 chars) "Let's look at line 1110 in `fastapi/applications.py`."
+  [  18.2s] 📖 read_file (fastapi/applications.py)
+  [  18.3s]   ✓ {'status': 'ok', 'filepath': 'fastapi/applications.py', 'content': '        return 
+self.openapi_schema\n\n    def setup(…
+  [  29.9s] 💭 (1372 chars) "The problem statement says: "OpenAPI, do not store `root_path` in servers".
+In `fastapi/applications.py`, line 1111:
+```..."
+  [  29.9s] 📖 read_file (fastapi/applications.py)
+  [  29.9s]   ✓ {'status': 'ok', 'filepath': 'fastapi/applications.py', 'content': '                Read more about
+it at the\n         …
+  [  34.6s] 💭 (525 chars) "The default is `True`.
+
+If the request is to "do not store `root_path` in servers", maybe we should change the default t..."
+  [  34.6s] 📖 read_file (fastapi/openapi/docs.py)
+  [  34.7s]   ✓ {'status': 'ok', 'filepath': 'fastapi/openapi/docs.py', 'content': 'import json\nfrom typing import
+Annotated, Any\n\nfr…
+  [  37.6s] 💭 (77 chars) "I need to see the rest of `get_swagger_ui_html` in `fastapi/openapi/docs.py`."
+  [  37.6s] 📖 read_file (fastapi/openapi/docs.py)
+  [  37.6s]   ✓ {'status': 'ok', 'filepath': 'fastapi/openapi/docs.py', 'content': '    <!-- `SwaggerUIBundle` is 
+now available on the p…
+  [ 161.4s] 💭 (14265 chars) "In `get_swagger_ui_html`, the `openapi_url` is inserted directly into the HTML:
+```python
+    html = f"""
+    <!DOCTYPE ..."
+  [ 161.4s] ✏️ edit_file (fastapi/applications.py)
+  [ 161.4s]   ✓ {'status': 'ok', 'filepath': 'fastapi/applications.py', 'occurrences': 1, 'strategy': 'exact', 
+'diff': '--- a/fastapi/ap…
+  [ 168.9s] 💭 (315 chars) "Now let's handle the Swagger UI escaping in `fastapi/openapi/docs.py`.
+
+I need to:
+1. Import `html`.
+2. Escape `swagger_..."
+  [ 168.9s] 📖 read_file (fastapi/openapi/docs.py)
+  [ 168.9s]   ✓ {'status': 'ok', 'filepath': 'fastapi/openapi/docs.py', 'content': 'import json\nfrom typing import
+Annotated, Any\n\nfr…
+  [ 197.5s] 💭 (77 chars) "I will apply the changes to `fastapi/openapi/docs.py`.
+
+First, import `html`."
+  [ 197.5s] ✏️ edit_file (fastapi/openapi/docs.py)
+  [ 197.5s]   ✓ {'status': 'ok', 'filepath': 'fastapi/openapi/docs.py', 'occurrences': 1, 'strategy': 'unescaped', 
+'diff': '--- a/fastap…
+  [ 207.4s] 💭 (41 chars) "Now escape the HTML attributes and title."
+  [ 207.4s] ✏️ edit_file (fastapi/openapi/docs.py)
+  [ 207.5s]   ❌ {'error': 'Invoking `edit_file()` failed as the following mandatory input parameters are not 
+present:\nold_string\nYou c…
+  [ 217.8s] 💭 (73 chars) "My apologies, I missed the `old_string` in the previous `edit_file` call."
+  [ 217.8s] ✏️ edit_file (fastapi/openapi/docs.py)
+  [ 217.9s]   ❌ {'error': 'Invoking `edit_file()` failed as the following mandatory input parameters are not 
+present:\nold_string\nYou c…
+  [ 228.7s] 💭 (129 chars) "I am making a mistake in the `edit_file` call. I need to provide the `old_string` 
+exactly as it is in the file.
+
+Let's t..."
+  [ 228.7s] ✏️ edit_file (fastapi/openapi/docs.py)
+  [ 228.7s]   ❌ {'error': 'Invoking `edit_file()` failed as the following mandatory input parameters are not 
+present:\nold_string\nYou c…
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   ✏️ edit_file                                                                                                   │
+│                                                                                                                 │
+│   Path:                                                                                                         │
+│     fastapi/openapi/docs.py                                                                                     │
+│                                                                                                                 │
+│   Response:                                                                                                     │
+│     {'error': 'Invoking `edit_file()` failed as the following mandatory input parameters are not                │
+│ present:\nold_string\nYou could retry calling this tool, but it is IMPORTANT for you to provide all the         │
+│ mandatory parameters.'}                                                                                         │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [9/24] fastapi_14986 (fastapi/fastapi)  ·  4m 00s                                                             │
+│                                                                                                                 │
+│           Tools ━━╸━━━━━━━━━━━━━━━━━━━   12 / 100  (88 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━━━━━━━━━━━━━━╸   4.0m / 4m  (0.0m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -1,0 +1,454 @@
+TASK: httpx_3672
+METRICS:
+{
+  "instance_id": "httpx_3672",
+  "resolved": "False",
+  "duration": "242.836714",
+  "patch_chars": "2164",
+  "patch_status": "PATCH",
+  "agent_timed_out": "True",
+  "exit_code": "2",
+  "tool_calls": "17",
+  "errors_display": "[Agent exceeded session timeout (4.0 min)]"
+}
+
+PROBLEM:
+Server connection handling.
+
+* Add `HTTPParser.keep_alive`.
+* Server... always read request to completion on keep alives.
+* `HTTPParser.complete` -> `.reset`
+* Close streams on server exit.
+* Don't raise `KeyboardException` on server exit.
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/src/ahttpx/_parsers.py
++++ b/src/ahttpx/_parsers.py
+@@ -375,13 +375,13 @@ async def recv_body(self) -> bytes:
+             self.recv_state = State.DONE
+         return body
+ 
+-    async def complete(self):
++    async def reset(self) -> bool:
+         is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
+         is_keepalive = self.send_keep_alive and self.recv_keep_alive
+ 
+         if not (is_fully_complete and is_keepalive):
+             await self.close()
+-            return
++            return False
+ 
+         if self.mode == Mode.CLIENT:
+             self.send_state = State.SEND_METHOD_LINE
+@@ -397,13 +397,21 @@ async def complete(self):
+         self.send_keep_alive = True
+         self.recv_keep_alive = True
+         self.processing_1xx = False
++        return True
+ 
+     async def close(self):
+         if self.send_state != State.CLOSED:
+             self.send_state = State.CLOSED
+             self.recv_state = State.CLOSED
+             await self.stream.close()
+ 
++    def is_keepalive(self) -> bool:
++        return (
++            self.send_keep_alive and
++            self.recv_keep_alive and
++            self.send_state != State.CLOSED
++        )
++
+     def is_idle(self) -> bool:
+         return (
+             self.send_state == State.SEND_METHOD_LINE or
+--- a/src/ahttpx/_pool.py
++++ b/src/ahttpx/_pool.py
+@@ -170,7 +170,7 @@ async def send(self, request: Request) -> Response:
+         await self._send_head(request)
+         await self._send_body(request)
+         code, headers = await self._recv_head()
+-        stream = HTTPStream(self._recv_body, self._complete)
++        stream = HTTPStream(self._recv_body, self._reset)
+         # TODO...
+         return Response(code, headers=headers, content=stream)
+         #    finally:
+@@ -235,9 +235,9 @@ async def _recv_head(self) -> tuple[int, Headers]:
+     async def _recv_body(self) -> bytes:
+         return await self._parser.recv_body()
+ 
+-    # Request/response cycle complete...
+-    async def _complete(self) -> None:
+-        await self._parser.complete()
++    # Request/response cycle reset...
++    async def _reset(self) -> None:
++        await self._parser.reset()
+         self._idle_expiry = time.monotonic() + self._keepalive_duration
+ 
+     async def _close(self) -> None:
+--- a/src/ahttpx/_server.py
++++ b/src/ahttpx/_server.py
+@@ -33,7 +33,7 @@ async def handle_requests(self):
+         try:
+             while not self._parser.is_closed():
+                 method, url, headers = await self._recv_head()
+-                stream = HTTPStream(self._recv_body, self._complete)
++                stream = HTTPStream(self._recv_body, self._reset)
+                 # TODO: Handle endpoint exceptions
+                 async with Request(method, url, headers=headers, content=stream) as request:
+                     try:
+@@ -43,12 +43,15 @@ async def handle_requests(self):
+                     except Exception:
+                         logger.error("Internal Server Error", exc_info=True)
+                         content = Text("Internal Server Error")
+-                        err = Response(code=500, content=content)
++                        err = Response(500, content=content)
+                         await self._send_head(err)
+                         await self._send_body(err)
+                     else:
+                         await self._send_head(response)
+                         await self._send_body(response)
++                if self._parser.is_keepalive():
++                    await stream.read()
++                await self._reset()
+         except Exception:
+             logger.error("Internal Server Error", exc_info=True)
+ 
+@@ -88,8 +91,8 @@ async def _send_body(self, response: Response):
+         await self._parser.send_body(b'')
+ 
+     # Start it all over again...
+-    async def _complete(self):
+-        await self._parser.complete
++    async def _reset(self):
++        await self._parser.reset()
+         self._idle_expiry = time.monotonic() + self._keepalive_duration
+ 
+ 
+--- a/src/httpx/_network.py
++++ b/src/httpx/_network.py
+@@ -83,6 +83,9 @@ def close(self) -> None:
+             self._is_closed = True
+             self._socket.close()
+ 
++    def is_closed(self) -> bool:
++        return self._is_closed
++
+     def __repr__(self):
+         description = ""
+         description += " TLS" if self._is_tls else ""
+@@ -160,7 +163,7 @@ def __init__(self, listener: NetworkListener, handler: typing.Callable[[NetworkS
+         self._max_workers = 5
+         self._executor = None
+         self._thread = None
+-        self._streams = list[NetworkStream]
++        self._streams: list[NetworkStream] = []
+ 
+     @property
+     def host(self):
+@@ -177,11 +180,18 @@ def __enter__(self):
+ 
+     def __exit__(self, exc_type, exc_val, exc_tb):
+         self.listener.close()
++        for stream in self._streams:
++            stream.close()
+         self._executor.shutdown(wait=True)
+ 
+     def _serve(self):
+         while stream := self.listener.accept():
+             self._executor.submit(self._handler, stream)
++            self._streams = [
++                stream for stream in self._streams
++                if not stream.is_closed()
++            ]
++            self._streams.append(stream)
+ 
+     def _handler(self, stream):
+         try:
+--- a/src/httpx/_parsers.py
++++ b/src/httpx/_parsers.py
+@@ -375,13 +375,13 @@ def recv_body(self) -> bytes:
+             self.recv_state = State.DONE
+         return body
+ 
+-    def complete(self):
++    def reset(self) -> bool:
+         is_fully_complete = self.send_state == State.DONE and self.recv_state == State.DONE
+         is_keepalive = self.send_keep_alive and self.recv_keep_alive
+ 
+         if not (is_fully_complete and is_keepalive):
+             self.close()
+-            return
++            return False
+ 
+         if self.mode == Mode.CLIENT:
+             self.send_state = State.SEND_METHOD_LINE
+@@ -397,13 +397,21 @@ def complete(self):
+         self.send_keep_alive = True
+         self.recv_keep_alive = True
+         self.processing_1xx = False
++        return True
+ 
+     def close(self):
+         if self.send_state != State.CLOSED:
+             self.send_state = State.CLOSED
+             self.recv_state = State.CLOSED
+             self.stream.close()
+ 
++    def is_keepalive(self) -> bool:
++        return (
++            self.send_keep_alive and
++            self.recv_keep_alive and
++            self.send_state != State.CLOSED
++        )
++
+     def is_idle(self) -> bool:
+         return (
+             self.send_state == State.SEND_METHOD_LINE or
+--- a/src/httpx/_pool.py
++++ b/src/httpx/_pool.py
+@@ -170,7 +170,7 @@ def send(self, request: Request) -> Response:
+         self._send_head(request)
+         self._send_body(request)
+         code, headers = self._recv_head()
+-        stream = HTTPStream(self._recv_body, self._complete)
++        stream = HTTPStream(self._recv_body, self._reset)
+         # TODO...
+         return Response(code, headers=headers, content=stream)
+         #    finally:
+@@ -235,9 +235,9 @@ def _recv_head(self) -> tuple[int, Headers]:
+     def _recv_body(self) -> bytes:
+         return self._parser.recv_body()
+ 
+-    # Request/response cycle complete...
+-    def _complete(self) -> None:
+-        self._parser.complete()
++    # Request/response cycle reset...
++    def _reset(self) -> None:
++        self._parser.reset()
+         self._idle_expiry = time.monotonic() + self._keepalive_duration
+ 
+     def _close(self) -> None:
+--- a/src/httpx/_server.py
++++ b/src/httpx/_server.py
+@@ -33,7 +33,7 @@ def handle_requests(self):
+         try:
+             while not self._parser.is_closed():
+                 method, url, headers = self._recv_head()
+-                stream = HTTPStream(self._recv_body, self._complete)
++                stream = HTTPStream(self._recv_body, self._reset)
+                 # TODO: Handle endpoint exceptions
+                 with Request(method, url, headers=headers, content=stream) as request:
+                     try:
+@@ -43,12 +43,15 @@ def handle_requests(self):
+                     except Exception:
+                         logger.error("Internal Server Error", exc_info=True)
+                         content = Text("Internal Server Error")
+-                        err = Response(code=500, content=content)
++                        err = Response(500, content=content)
+                         self._send_head(err)
+                         self._send_body(err)
+                     else:
+                         self._send_head(response)
+                         self._send_body(response)
++                if self._parser.is_keepalive():
++                    stream.read()
++                self._reset()
+         except Exception:
+             logger.error("Internal Server Error", exc_info=True)
+ 
+@@ -88,8 +91,8 @@ def _send_body(self, response: Response):
+         self._parser.send_body(b'')
+ 
+     # Start it all over again...
+-    def _complete(self):
+-        self._parser.complete
++    def _reset(self):
++        self._parser.reset()
+         self._idle_expiry = time.monotonic() + self._keepalive_duration
+ 
+ 
+@@ -99,7 +102,10 @@ def __init__(self, host, port):
+ 
+     def wait(self):
+         while(True):
+-            sleep(1)
++            try:
++                sleep(1)
++            except KeyboardInterrupt:
++                break
+ 
+ 
+ @contextlib.contextmanager
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_parsers.py
++++ b/tests/test_parsers.py
+@@ -67,7 +67,7 @@ def test_parser():
+     assert terminator == b''
+ 
+     assert not p.is_idle()
+-    p.complete()
++    p.reset()
+     assert p.is_idle()
+ 
+ 
+@@ -113,7 +113,7 @@ def test_parser_server():
+     )
+ 
+     assert not p.is_idle()
+-    p.complete()
++    p.reset()
+     assert p.is_idle()
+ 
+ 
+@@ -315,7 +315,7 @@ def test_parser_repr():
+     p.recv_body()
+     assert repr(p) == "<HTTPParser [client DONE, server DONE]>"
+ 
+-    p.complete()
++    p.reset()
+     assert repr(p) == "<HTTPParser [client SEND_METHOD_LINE, server WAIT]>"
+ 
+ 
+@@ -554,7 +554,7 @@ def test_client_connection_close():
+ 
+     assert repr(p) == "<HTTPParser [client DONE, server DONE]>"
+ 
+-    p.complete()
++    p.reset()
+     assert repr(p) == "<HTTPParser [client CLOSED, server CLOSED]>"
+     assert p.is_closed()
+ 
+@@ -591,7 +591,7 @@ def test_server_connection_close():
+     assert terminator == b""
+ 
+     assert repr(p) == "<HTTPParser [client DONE, server DONE]>"
+-    p.complete()
++    p.reset()
+     assert repr(p) == "<HTTPParser [client CLOSED, server CLOSED]>"
+ 
+ 
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository encode/httpx.
+  [   5.6s] 💭 (585 chars) "The problem statement lists several tasks related to server connection handling in 
+`httpx`:
+1. Add `HTTPParser.keep_aliv..."
+  [   5.6s] 📖 read_file (src/httpx/_parsers.py)
+  [   5.6s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'content': 'import enum\n\nfrom ._streams 
+import Stream\n\n__all__…
+  [   8.4s] 💭 (100 chars) "I need to see the rest of `HTTPParser` in `src/httpx/_parsers.py`, especially the 
+`complete` method."
+  [   8.4s] 📖 read_file (src/httpx/_parsers.py)
+  [   8.4s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'content': 'import enum\n\nfrom ._streams 
+import Stream\n\n__all__…
+  [  17.4s] 💭 (816 chars) "Wait, I called `read_file` with `start_line=151` but it returned the same content as 
+before (lines 1-150). It seems I ma..."
+  [  17.4s] 📖 read_file (src/httpx/_parsers.py)
+  [  17.4s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'content': '\n        self.send_state = 
+State.SEND_HEADERS\n\n    …
+  [  20.3s] 💭 (70 chars) "I need to see the rest of `recv_headers`, `recv_body`, and `complete`."
+  [  20.3s] 📖 read_file (src/httpx/_parsers.py)
+  [  20.3s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'content': '            headers.append((name,
+value))\n\n        #…
+  [  32.2s] 💭 (1185 chars) "Okay, I have the `HTTPParser` implementation.
+
+Tasks:
+1. Add `HTTPParser.keep_alive`.
+2. Server... always read request t..."
+  [  32.2s] 📖 read_file (src/httpx/_server.py)
+  [  32.2s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_server.py', 'content': 'import contextlib\nimport 
+logging\nimport time\n\nfrom …
+  [  46.1s] 💭 (1777 chars) "In `src/httpx/_server.py`, I see:
+
+```python
+    # Start it all over again...
+    def _complete(self):
+        self._par..."
+  [  46.1s] 📖 read_file (src/httpx/_streams.py)
+  [  46.1s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_streams.py', 'content': 'import io\nimport typing\nimport 
+types\nimport os\n\n\…
+  [ 114.2s] 💭 (8499 chars) "In `HTTPStream.close()`:
+```python
+    def close(self) -> None:\n        self._buffer.close()\n        if self._complete..."
+  [ 114.2s] 📖 read_file (src/httpx/_network.py)
+  [ 114.3s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_network.py', 'content': 'import concurrent.futures\nimport
+contextlib\nimport c…
+  [ 117.0s] 💭 (70 chars) "I need to see the rest of `NetworkBackend` in `src/httpx/_network.py`."
+  [ 117.0s] 📖 read_file (src/httpx/_network.py)
+  [ 117.0s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_network.py', 'content': '        traceback: 
+types.TracebackType | None = None,\…
+  [ 171.8s] 💭 (3501 chars) "In `NetworkServer`:
+```python
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.listener.close()
+        s..."
+  [ 171.8s] 📖 read_file (src/httpx/_parsers.py)
+  [ 171.8s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'content': 'import enum\n\nfrom ._streams 
+import Stream\n\n__all__…
+  [ 174.2s] 💭 (53 chars) "I need to find the `complete` method in `HTTPParser`."
+  [ 174.2s] 🔧 run_command grep -n "def complete" src/httpx/_parsers.py
+  [ 174.3s]   → 378:    def complete(self):
+  [ 175.9s] 💭 (33 chars) "Let's read the `complete` method."
+  [ 175.9s] 📖 read_file (src/httpx/_parsers.py)
+  [ 175.9s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'content': '    def complete(self):\n        
+is_fully_complete = s…
+  [ 182.6s] 💭 (169 chars) "Now I will apply the changes to `src/httpx/_parsers.py`.
+1. Add `keep_alive` property.
+2. Rename `complete` to `reset`.
+..."
+  [ 182.6s] ✏️ edit_file (src/httpx/_parsers.py)
+  [ 182.6s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'occurrences': 1, 'strategy': 'unescaped', 
+'diff': '--- a/src/http…
+  [ 184.7s] 💭 (33 chars) "Now rename `complete` to `reset`."
+  [ 184.7s] ✏️ edit_file (src/httpx/_parsers.py)
+  [ 184.8s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_parsers.py', 'occurrences': 1, 'strategy': 'exact', 
+'diff': '--- a/src/httpx/_p…
+  [ 187.9s] 💭 (257 chars) "Now let's update `src/httpx/_server.py`.
+1. Update `HTTPConnection._complete` to read remaining body and call `self._par..."
+  [ 187.9s] 📖 read_file (src/httpx/_server.py)
+  [ 188.0s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_server.py', 'content': 'import contextlib\nimport 
+logging\nimport time\n\nfrom …
+  [ 196.3s] 💭 (710 chars) "Updating `HTTPConnection._complete`:
+
+```python
+    def _complete(self):
+        # Read remaining body to completion if ..."
+  [ 196.3s] ✏️ edit_file (src/httpx/_server.py)
+  [ 196.3s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_server.py', 'occurrences': 1, 'strategy': 'exact', 'diff':
+'--- a/src/httpx/_se…
+  [ 201.3s] 💭 (23 chars) "Now update `_complete`."
+  [ 201.3s] ✏️ edit_file (src/httpx/_server.py)
+  [ 201.3s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_server.py', 'occurrences': 1, 'strategy': 'unescaped', 
+'diff': '--- a/src/httpx…
+  [ 208.2s] 💭 (53 chars) "Now update `serve_http` to catch `KeyboardInterrupt`."
+  [ 208.2s] ✏️ edit_file (src/httpx/_server.py)
+  [ 208.2s]   ✓ {'status': 'ok', 'filepath': 'src/httpx/_server.py', 'occurrences': 1, 'strategy': 'unescaped', 
+'diff': '--- a/src/httpx…
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   ✏️ edit_file                                                                                                   │
+│                                                                                                                 │
+│   Path:                                                                                                         │
+│     src/httpx/_server.py                                                                                        │
+│                                                                                                                 │
+│   Response:                                                                                                     │
+│     {'status': 'ok', 'filepath': 'src/httpx/_server.py', 'occurrences': 1, 'strategy': 'unescaped', 'diff':     │
+│ '--- a/src/httpx/_server.py\n+++ b/src/httpx/_server.py\n@@ -118,10 +118,13 @@\n     )\n \n     backend =       │
+│ NetworkBackend()\n-    with backend.serve("127.0.0.1", 8080, handler) as server:\n-        server =             │
+│ HTTPServer(server.host, server.port)\n-        logger.info(f"Serving on {server.url} (Press CTRL+C to           │
+│ quit)")\n-        yield server\n+    try:\n+        with backend.serve("127.0.0.1", 8080, handler) as           │
+│ server:\n+            server = HTTPServer(server.host, server.port)\n+            logger.info(f"Serving on      │
+│ {server.url} (Press CTRL+C to quit)")\n+            yield server\n+    except KeyboardInterrupt:\n+             │
+│ pass\n \n \n def run(app):\n', 'is_truncated': False}                                                           │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [24/24] httpx_3672 (encode/httpx)  ·  4m 00s                                                                  │
+│                                                                                                                 │
+│           Tools ━━━╸━━━━━━━━━━━━━━━━━━   17 / 100  (83 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━━━━━━━━━━━━━━╸   4.0m / 4m  (0.0m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

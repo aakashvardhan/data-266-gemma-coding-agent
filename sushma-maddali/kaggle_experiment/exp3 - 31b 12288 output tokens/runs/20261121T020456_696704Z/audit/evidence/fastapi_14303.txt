@@ -1,0 +1,321 @@
+TASK: fastapi_14303
+METRICS:
+{
+  "instance_id": "fastapi_14303",
+  "resolved": "False",
+  "duration": "106.32127",
+  "patch_chars": "745",
+  "patch_status": "PATCH",
+  "agent_timed_out": "False",
+  "exit_code": "2",
+  "tool_calls": "18",
+  "errors_display": "[]"
+}
+
+PROBLEM:
+🐛 Fix parsing extra `Form` parameter list
+
+## Description
+
+Currently if we declare Form parameters as model with `extra="allow"` and then pass extra parameter with multiple values, only last value of such parameter will be passed to model validator:
+
+```py
+from fastapi import FastAPI, Form
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+app = FastAPI()
+
+
+class Model(BaseModel):
+    param: str
+
+    model_config = {"extra": "allow"}
+
+@app.post("/")
+async def model_with_extra(data: Model = Form()):
+    return data
+
+
+def test_pass_extra_list():
+    client = TestClient(app)
+    resp = client.post(
+        "/",
+        data={
+            "param": "123",
+            "param2": ["456", "789"],  # Pass a list of values as extra parameter
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "param": "123",
+        "param2": ["456", "789"],
+    }
+    # AssertionError: assert
+    # {'param': '123', 'param2': '789'}
+    # ==
+    # {'param': '123', 'param2': ['456', '789']}
+```
+
+The part of code that adds extra parameters is:
+
+https://github.com/fastapi/fastapi/blob/972a967d5d3fa24d450637c36c6b7ad1f1d8c1b6/fastapi/dependencies/utils.py#L901-L903
+
+The problem is in `received_body.items()` - it returns only last value for each key.
+To fix this we need to iterate over all keys in `received_body` and get the values using `received_body.getlist(key)`:
+
+```py
+    for key in received_body.keys():
+        if key not in values:
+            param_values = received_body.getlist(key)
+            if len(param_values) == 1:
+                values[key] = param_values[0]
+            else:
+                values[key] = param_values
+```
+
+## Alternative implementation
+
+This solution parses single value as string
+
+`extra=string` -> `{"extra": "string"}`
+
+but multiple values as list of strings
+
+`extra=string1&extra=string2` -> `{"extra": ["string1", "string2"]}`
+
+We can consider always parse extra parameters as lists
+
+```py
+    for key in received_body.keys():
+        if key not in values:
+            values[key] = received_body.getlist(key)
+```
+
+This way for single value we would also have list with one element:
+
+`extra=string` -> `{"extra": ["string"]}`
+
+It's more consistent, but probably not what people expect for single value.
+
+I think we should go with current implementation (single value -> single string, multiple values -> list of strings)
+
+## Other parameters
+
+Query\Header\Cookie parameters likely have the same issue, I will look at it a bit later and open separate PR to fix this
+
+PUBLIC REFERENCE PATCH (POST-HOC AUDIT ONLY):
+--- a/fastapi/dependencies/utils.py
++++ b/fastapi/dependencies/utils.py
+@@ -903,9 +903,13 @@ async def process_fn(
+         if value is not None:
+             values[field.alias] = value
+     field_aliases = {field.alias for field in body_fields}
+-    for key, value in received_body.items():
++    for key in received_body.keys():
+         if key not in field_aliases:
+-            values[key] = value
++            param_values = received_body.getlist(key)
++            if len(param_values) == 1:
++                values[key] = param_values[0]
++            else:
++                values[key] = param_values
+     return values
+ 
+ 
+
+VERIFICATION PATCH (POST-HOC AUDIT ONLY):
+--- a/tests/test_forms_single_model.py
++++ b/tests/test_forms_single_model.py
+@@ -2,6 +2,7 @@
+ 
+ from dirty_equals import IsDict
+ from fastapi import FastAPI, Form
++from fastapi._compat import PYDANTIC_V2
+ from fastapi.testclient import TestClient
+ from pydantic import BaseModel, Field
+ from typing_extensions import Annotated
+@@ -17,11 +18,27 @@ class FormModel(BaseModel):
+     alias_with: str = Field(alias="with", default="nothing")
+ 
+ 
++class FormModelExtraAllow(BaseModel):
++    param: str
++
++    if PYDANTIC_V2:
++        model_config = {"extra": "allow"}
++    else:
++
++        class Config:
++            extra = "allow"
++
++
+ @app.post("/form/")
+ def post_form(user: Annotated[FormModel, Form()]):
+     return user
+ 
+ 
++@app.post("/form-extra-allow/")
++def post_form_extra_allow(params: Annotated[FormModelExtraAllow, Form()]):
++    return params
++
++
+ client = TestClient(app)
+ 
+ 
+@@ -131,3 +148,33 @@ def test_no_data():
+             ]
+         }
+     )
++
++
++def test_extra_param_single():
++    response = client.post(
++        "/form-extra-allow/",
++        data={
++            "param": "123",
++            "extra_param": "456",
++        },
++    )
++    assert response.status_code == 200, response.text
++    assert response.json() == {
++        "param": "123",
++        "extra_param": "456",
++    }
++
++
++def test_extra_param_list():
++    response = client.post(
++        "/form-extra-allow/",
++        data={
++            "param": "123",
++            "extra_params": ["456", "789"],
++        },
++    )
++    assert response.status_code == 200, response.text
++    assert response.json() == {
++        "param": "123",
++        "extra_params": ["456", "789"],
++    }
+
+SAVED AGENT TRANSCRIPT:
+  [   0.0s] 📋 System Prompt: You are an expert autonomous software engineer assigned to resolve an issue in a 
+repository efficiently and decisively.
+  [   0.0s] 🎯 Task Prompt: You are evaluating a software engineering task for repository fastapi/fastapi.
+  [  11.5s] 💭 (316 chars) "The user wants to fix a bug where extra `Form` parameters with multiple values are not 
+correctly parsed when using a Pyd..."
+  [  11.5s] 📝 write_file (reproduce_bug.py, 40 lines)
+  [  11.5s]   ✓ {'status': 'ok', 'filepath': 'reproduce_bug.py', 'size': 884}
+  [  12.6s] 💭 (32 chars) "Now run the reproduction script."
+  [  12.6s] 🔧 run_command python3 reproduce_bug.py
+  [  13.4s]   → Test failed: 
+  [  15.9s] 💭 (194 chars) "The test failed as expected. Now let's examine the code in 
+`fastapi/dependencies/utils.py` around the lines mentioned in..."
+  [  15.9s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  15.9s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '            assert 
+isinstance(value, sequence_…
+  [  29.4s] 💭 (1569 chars) "The code is:
+```python
+    field_aliases = {field.alias for field in body_fields}
+    for key, value in received_body.it..."
+  [  29.4s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  29.4s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '    body_param_names_set 
+= {field.name for fie…
+  [  32.8s] 💭 (221 chars) "The function is `_extract_form_body`. `received_body` is of type `FormData`.
+`FormData` is likely `starlette.formdata.Fo..."
+  [  32.8s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  32.8s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': 'import 
+dataclasses\nimport inspect\nfrom conte…
+  [  34.6s] 💭 (96 chars) "I don't see `FormData` imported here. Let me search for where `FormData` is defined or 
+imported."
+  [  34.6s] 🔧 run_command grep -r "class FormData" .
+  [  34.7s]   → ./docs/en/docs/release-notes.md:class FormData(BaseModel):
+  [  36.7s] 💭 (109 chars) "It seems `FormData` is used as a type hint. Let's see where it's imported in 
+`fastapi/dependencies/utils.py`."
+  [  36.7s] 🔧 run_command grep "FormData" fastapi/dependencies/utils.py
+  [  36.8s]   →     FormData,
+  [  38.5s] 💭 (56 chars) "Let's look at the imports again. I might have missed it."
+  [  38.5s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  38.5s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': 'from 
+fastapi._compat.shared import annotation_…
+  [  58.2s] 💭 (1809 chars) "Yes, `FormData` is imported from `starlette.datastructures`.
+`starlette.datastructures.FormData` is a subclass of `Immut..."
+  [  58.2s] ✏️ edit_file (fastapi/dependencies/utils.py)
+  [  58.3s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'occurrences': 1, 'strategy': 
+'exact', 'diff': '--- a/fast…
+  [  59.7s] 💭 (44 chars) "Now let's run the reproduction script again."
+  [  59.7s] 🔧 run_command python3 reproduce_bug.py
+  [  60.3s]   → Test passed!
+  [  64.5s] 💭 (458 chars) "The test passed!
+
+The problem description also mentioned:
+"Query\Header\Cookie parameters likely have the same issue, I ..."
+  [  64.5s] 🔧 run_command grep -n "\.items()" fastapi/dependencies/utils.py
+  [  64.5s]   → 257:    for param_name, param in signature_params.items():
+  [  66.1s] 💭 (21 chars) "Let's check line 794."
+  [  66.1s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  66.2s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '                
+field.field_info, "convert_und…
+  [  68.5s] 💭 (108 chars) "This looks like the same pattern. Let's see what `received_params` is.
+I'll look at the function definition."
+  [  68.5s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  68.5s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': ') -> Tuple[Dict[str, 
+Any], List[Any]]:\n    va…
+  [  70.4s] 💭 (77 chars) "The function is likely `_extract_params`. Let's find the function definition."
+  [  70.4s] 🔧 run_command grep -n "async def _extract_params" fastapi/dependencies/utils.py
+  [  70.5s]   → error (exit 0): 
+  [  71.9s] 💭 (40 chars) "Let me search for `def _extract_params`."
+  [  71.9s] 🔧 run_command grep -n "def _extract_params" fastapi/dependencies/utils.py
+  [  72.0s]   → error (exit 0): 
+  [  73.5s] 💭 (30 chars) "Let me look at the file again."
+  [  73.5s] 📖 read_file (fastapi/dependencies/utils.py)
+  [  73.6s]   ✓ {'status': 'ok', 'filepath': 'fastapi/dependencies/utils.py', 'content': '        
+response=response,\n        dependency…
+  [  78.5s] 💭 (506 chars) "The function is `request_params_to_args`.
+`received_params` is `Union[Mapping[str, Any], QueryParams, Headers]`.
+`QueryP..."
+  [  78.5s] 🔧 run_command python3 reproduce_bug.py
+  [  79.1s]   → Test passed!
+  [  83.4s] 💭 (533 chars) "The test passed. I have implemented the fix as suggested in the issue description.
+
+Summary of changes:
+In `fastapi/depe..."
+  [  83.4s] 🤖 submit_patch
+  [  83.5s]   → submit_patch: {"status": "ok", "patch_size": 1818, "files_changed": 2}
+  [  89.1s] 💭 (652 chars) "Wait, `files_changed: 2`? I only edited `fastapi/dependencies/utils.py`.
+Ah, I also created `reproduce_bug.py`. But `sub..."
+  [  89.1s] 🔧 run_command rm reproduce_bug.py
+  [  89.2s]   🔧 
+  [  90.0s] 💭 (33 chars) "Now let's submit the patch again."
+  [  90.0s] 🤖 submit_patch
+  [  90.0s]   → submit_patch: {"status": "ok", "patch_size": 745, "files_changed": 1}
+  [  91.0s] 💭 (45 chars) "Now it's `files_changed: 1`. This is correct."
+  [  91.0s] 🤖 get_status
+  [  91.0s]   → get_status: {"status": "ok", "tool_calls_used": 18, "patch_submitted": true, "patch_size": 745, 
+"tool_calls_remaining": 82, "max_tool_calls": 100, "time_seconds_r...
+  [  95.8s] 💭 (26 chars) "I have completed the task."
+  [  95.8s] ✅ Agent finished: The bug was that extra `Form` parameters with multiple values were not correctly 
+parsed when using a Pydantic model with `extra="allow"`. This happened because `received_body.items()` was used, 
+which ...
+
+╭───────────────────────────────────────────────── Latest Detail ─────────────────────────────────────────────────╮
+│   ✅ Agent Finished                                                                                             │
+│                                                                                                                 │
+│   Message:                                                                                                      │
+│     The bug was that extra `Form` parameters with multiple values were not correctly parsed when using a        │
+│ Pydantic model with `extra="allow"`. This happened because `received_body.items()` was used, which only returns │
+│ the last value for each key in a `MultiDict`.                                                                   │
+│                                                                                                                 │
+│     I fixed this in `fastapi/dependencies/utils.py` within the `_extract_form_body` function by iterating over  │
+│ `received_body.keys()` and using `received_body.getlist(key)` to retrieve all values for each extra parameter.  │
+│ If only one value is present, it is passed as a single string; otherwise, it is passed as a list of strings.    │
+│                                                                                                                 │
+│     Verified the fix with a reproduction script.                                                                │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────── SWE-gemma Agent Evaluator ───────────────────────────────────────────╮
+│   [8/24] fastapi_14303 (fastapi/fastapi)  ·  1m 35s                                                             │
+│                                                                                                                 │
+│           Tools ━━━╸━━━━━━━━━━━━━━━━━━   18 / 100  (82 left)                                                    │
+│            Cost ━━━━━━━━━━━━━━━━━━━━━━   $0.00 (Unlimited)                                                      │
+│            Time ━━━━━━━━╸━━━━━━━━━━━━━   1.6m / 4m  (2.4m left)                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
