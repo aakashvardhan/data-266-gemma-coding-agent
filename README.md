@@ -36,7 +36,7 @@ The ranks and group scores are from Kaggle’s public leaderboard export dated *
 | 2b | Nov 27 · GRPO v6, ref `58987249` | 0.13 | [Kaggle submissions][submissions] · [Verifier report][aakash] |
 | 2b | Nov 28 · Pratiksha Exp 1 LoRA, ref `59044891` | 0.10 | [Kaggle submissions][submissions] · [Pratiksha’s report][pratiksha-report] |
 | 2b | Nov 29 · GRPO v8, ref `59113637` | 0.13 | [Kaggle submissions][submissions] · [Verifier report][aakash] |
-| 2b | Nov 30 · rank-16 QLoRA on 59 trajectories, ref `59171096` | 0.12 | [Kaggle submissions][submissions] |
+| 2b | Nov 30 · Pratiksha’s rank-16 QLoRA on 59 trajectories, ref `59171096` | **0.12** | [Kaggle submissions][submissions] |
 | 2b | Dec 1 · attention-only fine-tuning, ref `59223598` | Pending at receipt check | [Kaggle submissions][submissions] · [Pratiksha’s report][pratiksha-report] |
 
 Dates alongside submission references are UTC. Group 2a dates are from team records and are approximate. The 0.12 receipt describes a rank-16 adapter. Pratiksha’s report describes the attention-only V3 as rank 8. Group 2a’s R10 public score remains unconfirmed. [Kaggle submissions][submissions] · [Pratiksha’s report][pratiksha-report] · [Team report][report]
@@ -79,7 +79,7 @@ Start with the [pinned repository snapshot][snapshot], [archived S8 submission][
 | Ruchika Chaurasia | 2a | Graph-first, lean-agent and staged designs, token caps, and trace analysis. [Experiment log][ruchika] · [Team scores][report] | **0.10** |
 | Omkar Haribhau Rajale | 2b | Reasoning-budget and symbol-retrieval studies, thought-history ablation, paired validation, and verifier diagnostics. [Experiment log][omkar] | **0.13** |
 | Kanika Mamgain | 2b | Prompt and budget experiments, scratch-file cleanup, checkout-local verification, and 10-task practice runs. [Notebooks and logs][kanika] · [Experiment report][kanika-report] | **0.13** |
-| Pratiksha Kaushik | 2b | Trajectory curation, supervised QLoRA, tool-call format diagnosis, and attention-only training. [Notebooks and packages][pratiksha] · [Experiment report][pratiksha-report] | **0.10** confirmed for named Exp 1 · attention-only pending |
+| Pratiksha Kaushik | 2b | Trajectory curation, supervised QLoRA, tool-call format diagnosis, and attention-only training. [Notebooks and packages][pratiksha] · [Experiment report][pratiksha-report] | **0.12** |
 | Aakash Madabhushi | 2b | Patch replay and verification, held-out evaluation, selector and retry design, ReST-EM, GRPO training and submissions. [Experiment report][aakash] · [Run evidence][aakash-evidence] | **0.13** |
 
 [competition]: https://www.kaggle.com/competitions/gemma-4-developer-agent
